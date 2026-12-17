@@ -80,8 +80,13 @@ class FreebuffSession(
     private var busyJob: Job? = null
     private var lastResumeId: String? = null
 
-    /** Folder kerja guest saat ini (dari layar, diperbarui real-time). */
-    private val _currentPath = MutableStateFlow("/root")
+    /**
+     * Folder kerja guest saat ini (dari layar, diperbarui real-time).
+     * Selalu path guest; bawaan proyek "/sdcard/Projects", tidak
+     * pernah "/root" atau folder config manicode.
+     */
+    private val _currentPath =
+        MutableStateFlow(EnginePaths.DEFAULT_PROJECT_GUEST)
     val currentPath: StateFlow<String> = _currentPath.asStateFlow()
 
     /** Model terdeteksi dari layar/config Freebuff, null bila tak ketemu. */
@@ -179,7 +184,11 @@ class FreebuffSession(
     private fun startInternal(hostCwd: File, resumeId: String?, force: Boolean) {
         // Idempotent: masuk lagi ke chat folder/sesi sama tidak
         // me-restart, kecuali dipaksa (newChat).
-        if (!force && _isRunning.value && lastHostCwd?.path == hostCwd.path &&
+        val effectiveGuest = EnginePaths.sanitizeProjectGuestPath(
+            paths.guestPath(hostCwd),
+        )
+        if (!force && _isRunning.value &&
+            lastHostCwd?.path == paths.hostPath(effectiveGuest).path &&
             lastResumeId == resumeId
         ) {
             return
@@ -188,9 +197,17 @@ class FreebuffSession(
             stop()
         }
         synchronized(stateLock) { resetTranscriptLocked() }
-        lastHostCwd = hostCwd
+        // Sanitasi cwd: folder config manicode / HOME / rootfs yang
+        // terbawa riwayat lama tidak boleh jadi proyek (bug header
+        // "/root/.config/manicode"); jatuh ke proyek bawaan
+        // /sdcard/Projects. Path tampil selalu guest.
+        val guestCwd = EnginePaths.sanitizeProjectGuestPath(
+            paths.guestPath(hostCwd),
+        )
+        val effectiveHostCwd = paths.hostPath(guestCwd)
+        runCatching { effectiveHostCwd.mkdirs() }
+        lastHostCwd = effectiveHostCwd
         lastResumeId = resumeId
-        val guestCwd = paths.guestPath(hostCwd)
         _currentPath.value = guestCwd
         _detectedModel.value = ModelDetector.detectedModel(paths)
         val myGeneration = ++generation
@@ -201,7 +218,7 @@ class FreebuffSession(
         }
         val command = proot.command(guestArgs, guestCwd)
         readerJob = scope.launch(Dispatchers.IO) {
-            runSession(command, hostCwd, myGeneration)
+            runSession(command, effectiveHostCwd, myGeneration)
         }
     }
 
@@ -268,6 +285,89 @@ class FreebuffSession(
     }
 
     /**
+     * Minta Freebuff membuka picker model: kirim "/model" + Enter.
+     * Daftar opsi muncul di [uiState] (modelOptions +
+     * modelPickerVisible) begitu layar picker terdeteksi
+     * ScreenInterpreter dari frame aktif; tidak ada daftar model
+     * karangan di sisi app.
+     */
+    fun requestModelPicker() {
+        sendCommand("/model")
+    }
+
+    /**
+     * Pilih opsi picker model pada [index] (urutan sama dengan
+     * uiState.modelOptions; [name] hanya untuk validasi pemanggil,
+     * navigasi murni berdasarkan index).
+     *
+     * Asumsi navigasi (format picker belum terverifikasi persis di
+     * device): kursor picker mulai di opsi terpilih saat ini
+     * (modelOptions.firstOrNull { it.selected }, atau index 0 bila
+     * tidak ada penanda terpilih), panah bawah/atas
+     * (ESC [ B / ESC [ A) memindahkan kursor satu opsi per
+     * keystroke tanpa wrap-around yang perlu diperhitungkan, dan
+     * Enter memilih opsi di kursor. Karena itu dikirim panah
+     * sebanyak selisih index dari opsi terpilih, lalu Enter,
+     * dalam satu tulisan PTY agar urutannya tidak terpisah.
+     * Picker disembunyikan optimistis; bila navigasi ternyata
+     * tidak menutup picker, snapshot berikutnya memunculkannya
+     * lagi dari layar sebenarnya.
+     */
+    fun selectModel(index: Int, name: String) {
+        val options = _uiState.value.modelOptions
+        if (index < 0 || (options.isNotEmpty() && index >= options.size)) {
+            return
+        }
+        val current = options.indexOfFirst { it.selected }
+            .takeIf { it >= 0 } ?: 0
+        val delta = index - current
+        val arrows = when {
+            delta > 0 -> "\u001B[B".repeat(delta)
+            delta < 0 -> "\u001B[A".repeat(-delta)
+            else -> ""
+        }
+        synchronized(stateLock) {
+            _uiState.value = _uiState.value.copy(
+                modelOptions = emptyList(),
+                modelPickerVisible = false,
+            )
+        }
+        if (_isRunning.value && ptyFd >= 0) {
+            writeToPty(arrows + "\r")
+        }
+    }
+
+    /**
+     * Tutup picker model tanpa memilih: kirim Esc. Picker
+     * disembunyikan optimistis; snapshot berikutnya mengoreksi
+     * bila picker ternyata masih tampil.
+     */
+    fun dismissModelPicker() {
+        synchronized(stateLock) {
+            _uiState.value = _uiState.value.copy(
+                modelOptions = emptyList(),
+                modelPickerVisible = false,
+            )
+        }
+        if (_isRunning.value && ptyFd >= 0) {
+            writeToPty("\u001B")
+        }
+    }
+
+    /**
+     * Ganti model manual dengan nama yang diketik user:
+     * kirim "/model <name>" + Enter. Nama dibersihkan dari
+     * karakter kontrol agar tidak menyuntikkan keystroke ke TUI.
+     */
+    fun sendManualModel(name: String) {
+        val cleaned = name.filter { ch ->
+            ch.code >= 0x20 && ch.code != 0x7F && ch.code !in 0x80..0x9F
+        }.trim()
+        if (cleaned.isEmpty()) return
+        sendCommand("/model $cleaned")
+    }
+
+    /**
      * Jawab prompt izin yang tampil di layar.
      *
      * Asumsi konservatif (belum terverifikasi di device): Enter
@@ -300,7 +400,7 @@ class FreebuffSession(
 
     /** Chat baru: hentikan sesi, bersihkan tampilan, mulai lagi di folder sama. */
     fun newChat() {
-        val cwd = lastHostCwd ?: paths.homeDir
+        val cwd = lastHostCwd ?: paths.defaultProjectDir
         stop()
         synchronized(stateLock) { resetTranscriptLocked() }
         lastResumeId = null
@@ -495,10 +595,11 @@ class FreebuffSession(
             lastFrameLines = frameLines
             val interpreted = interpreter.onSnapshot(
                 lines,
-                // Echo suppression hanya untuk pesan terakhir:
-                // pesan lama yang identik dengan jawaban sah
-                // berikutnya tidak boleh ikut terbuang.
-                sentMessages.takeLast(2),
+                // Echo suppression hanya untuk kiriman terakhir
+                // (pesan + perintah slash seperti /model): pesan
+                // lama yang identik dengan jawaban sah berikutnya
+                // tidak boleh ikut terbuang.
+                sentMessages.takeLast(4),
                 frameLines,
             )
             interpretedEvents = interpreted.events
@@ -510,7 +611,15 @@ class FreebuffSession(
             if (state.permission != null) answeredPermissionHash = null
             _uiState.value = state
             state.model?.let { _detectedModel.value = it }
-            state.path?.let { _currentPath.value = it }
+            // Path tampil selalu guest dan tidak pernah folder
+            // config: nilai layar yang tidak layak diabaikan,
+            // currentPath tetap folder proyek sesi ini.
+            state.path
+                ?.let { EnginePaths.normalizeGuestPath(it) }
+                ?.takeIf {
+                    it != "/" && !EnginePaths.isConfigGuestPath(it)
+                }
+                ?.let { _currentPath.value = it }
             if (state.busy) {
                 lastScreenBusyAt = System.currentTimeMillis()
                 if (!_isBusy.value) {

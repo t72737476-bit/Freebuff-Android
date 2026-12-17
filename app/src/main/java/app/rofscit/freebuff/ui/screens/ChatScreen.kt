@@ -60,6 +60,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,6 +92,7 @@ import app.rofscit.freebuff.R
 import app.rofscit.freebuff.engine.ChatEvent
 import app.rofscit.freebuff.engine.EngineService
 import app.rofscit.freebuff.engine.FreebuffSession
+import app.rofscit.freebuff.ui.GuestPaths
 import app.rofscit.freebuff.ui.LocalStrings
 import app.rofscit.freebuff.ui.components.FbChip
 import app.rofscit.freebuff.ui.components.toast
@@ -124,6 +127,12 @@ fun ChatScreen(
     var bashMode by remember { mutableStateOf(false) }
     var showPalette by remember { mutableStateOf(false) }
     var showFilePicker by remember { mutableStateOf(false) }
+    // Sheet model: tampil lokal segera saat /model dipilih (jangan diam
+    // menunggu TUI), atau saat engine menyatakan modelPickerVisible.
+    // Sesudah user memilih/batal, tampilan dari engine ditekan sampai
+    // engine menutup picker-nya, supaya sheet tidak muncul lagi sendiri.
+    var modelSheetLocal by remember { mutableStateOf(false) }
+    var modelSheetSuppressed by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
@@ -139,9 +148,19 @@ fun ChatScreen(
     BackHandler { onBack() }
 
     val busy = uiState.busy || isBusy
-    val path = uiState.path?.takeIf { it.isNotBlank() }
-        ?: currentPath.ifBlank { cwd.absolutePath }
+    // Header selalu path guest ("/sdcard/..."), tidak pernah path host
+    // rootfs/storage mentah dari engine/cwd.
+    val path = GuestPaths.toGuestDisplay(uiState.path)
+        ?: GuestPaths.toGuestDisplay(currentPath)
+        ?: GuestPaths.toGuestDisplay(cwd.absolutePath)
+        ?: GuestPaths.DEFAULT_PROJECT_GUEST
+    // Chip model: model asli dari uiState engine (fallback deteksi lokal).
     val model = uiState.model?.takeIf { it.isNotBlank() } ?: detectedModel
+    val showModelSheet = modelSheetLocal ||
+        (uiState.modelPickerVisible && !modelSheetSuppressed)
+    LaunchedEffect(uiState.modelPickerVisible) {
+        if (!uiState.modelPickerVisible) modelSheetSuppressed = false
+    }
     val sessionInfo = uiState.sessionInfo?.takeIf { it.isNotBlank() }
     val adLine = uiState.adLine?.takeIf { it.isNotBlank() }
 
@@ -150,9 +169,75 @@ fun ChatScreen(
     val hasConversation = visibleEvents.any {
         it is ChatEvent.UserMessage || it is ChatEvent.AssistantText
     }
-    // Indikator busy hanya bila belum ada ThinkLog live di akhir transcript.
-    val showBusyIndicator = busy && visibleEvents.lastOrNull() !is ChatEvent.ThinkLog
+    // Indikator busy hanya bila belum ada Think/Tool live di akhir transcript.
+    val lastEvent = visibleEvents.lastOrNull()
+    val showBusyIndicator = busy &&
+        lastEvent !is ChatEvent.ThinkLog && lastEvent !is ChatEvent.ToolLog
     val totalItems = visibleEvents.size + if (showBusyIndicator) 1 else 0
+
+    // --- Auto-collapse Think/Tool -------------------------------------
+    // followedByAssistant[i] = sudah ada bubble asisten SESUDAH event i.
+    // Think/Tool terbuka/live selama belum diikuti jawaban, lalu
+    // OTOMATIS tertutup sekali saat bubble asisten berikutnya muncul.
+    // Toggle manual dicatat bersama fase saat ditekan: override dari
+    // fase live diabaikan begitu jawaban tiba (auto-collapse tetap
+    // terjadi), override sesudah auto-collapse dihormati seterusnya
+    // (user bisa membuka manual lagi dan tidak ditutup paksa lagi).
+    val followedByAssistant = remember(visibleEvents) {
+        val followed = BooleanArray(visibleEvents.size)
+        var seenAssistant = false
+        for (i in visibleEvents.indices.reversed()) {
+            followed[i] = seenAssistant
+            if (visibleEvents[i] is ChatEvent.AssistantText) seenAssistant = true
+        }
+        followed
+    }
+    val manualLogExpanded = remember { mutableStateMapOf<Int, LogOverride>() }
+    // Durasi Think terukur lokal untuk label "Think · Xs" saat tertutup
+    // (hanya bila judul dari engine belum memuat durasi sendiri).
+    val thinkFirstSeenAt = remember { mutableMapOf<Int, Long>() }
+    val thinkDurationSec = remember { mutableStateMapOf<Int, Int>() }
+    var prevEventCount by remember { mutableIntStateOf(0) }
+    LaunchedEffect(visibleEvents) {
+        if (visibleEvents.size < prevEventCount) {
+            // Transcript direset (chat baru): state per-index lama dibuang
+            // supaya tidak menempel ke event baru di index yang sama.
+            manualLogExpanded.clear()
+            thinkFirstSeenAt.clear()
+            thinkDurationSec.clear()
+        }
+        prevEventCount = visibleEvents.size
+        val now = System.currentTimeMillis()
+        visibleEvents.forEachIndexed { index, event ->
+            if (event is ChatEvent.ThinkLog) {
+                val firstSeen = thinkFirstSeenAt.getOrPut(index) { now }
+                if (followedByAssistant.getOrElse(index) { false } &&
+                    index !in thinkDurationSec
+                ) {
+                    thinkDurationSec[index] =
+                        ((now - firstSeen) / 1000L).toInt().coerceAtLeast(0)
+                }
+            }
+        }
+    }
+
+    fun isLogExpanded(index: Int): Boolean {
+        val followed = followedByAssistant.getOrElse(index) { false }
+        val override = manualLogExpanded[index]
+        return if (override != null && override.wasFollowed == followed) {
+            override.expanded
+        } else {
+            // Default: terbuka selama live, tertutup sesudah jawaban tiba.
+            !followed
+        }
+    }
+
+    fun toggleLog(index: Int) {
+        manualLogExpanded[index] = LogOverride(
+            expanded = !isLogExpanded(index),
+            wasFollowed = followedByAssistant.getOrElse(index) { false },
+        )
+    }
 
     // Auto-scroll halus hanya bila user sedang di dekat bawah; kalau user
     // scroll ke atas membaca, posisi tidak dipaksa turun.
@@ -184,9 +269,25 @@ fun ChatScreen(
         }
     }
 
+    fun openModelPicker() {
+        // Sheet tampil segera secara lokal; daftar model menyusul dari
+        // engine lewat uiState.modelOptions (fallback manual di sheet).
+        modelSheetSuppressed = false
+        modelSheetLocal = true
+        session.requestModelPicker()
+    }
+
+    fun closeModelSheet() {
+        modelSheetLocal = false
+        modelSheetSuppressed = true
+    }
+
     fun pickCommand(command: FbCommand) {
         showPalette = false
-        if (command.needsArg) {
+        if (command.name == "/model") {
+            if (input.text.trimStart().startsWith("/")) input = TextFieldValue("")
+            openModelPicker()
+        } else if (command.needsArg) {
             val text = command.name + " "
             input = TextFieldValue(text, selection = TextRange(text.length))
             focusRequester.requestFocus()
@@ -204,6 +305,13 @@ fun ChatScreen(
         stickToBottom = true
         when {
             bashMode -> session.send(if (text.startsWith("!")) text else "!$text")
+            // /model ketikan manual: buka sheet native, jangan kirim buta.
+            text == "/model" -> openModelPicker()
+            text.startsWith("/model ") -> {
+                val arg = text.removePrefix("/model ").trim()
+                if (arg.isEmpty()) openModelPicker()
+                else session.sendManualModel(arg)
+            }
             // Slash command satu baris dikirim sebagai command, bukan pesan.
             text.startsWith("/") && !text.contains('\n') -> session.sendCommand(text)
             else -> session.send(text)
@@ -273,11 +381,24 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (model != null) {
-                    FbChip(
-                        text = model,
-                        textColor = FbColors.Accent,
-                        borderColor = FbColors.Accent.copy(alpha = 0.5f),
-                    )
+                    // Ketuk chip model = buka pemilih model (sama seperti /model).
+                    val chipInteraction = remember { MutableInteractionSource() }
+                    Box(
+                        modifier = Modifier
+                            .pressScale(chipInteraction)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(
+                                interactionSource = chipInteraction,
+                                indication = null,
+                            ) { openModelPicker() }
+                            .semantics { contentDescription = "Ganti model" },
+                    ) {
+                        FbChip(
+                            text = model,
+                            textColor = FbColors.Accent,
+                            borderColor = FbColors.Accent.copy(alpha = 0.5f),
+                        )
+                    }
                 }
                 if (sessionInfo != null) {
                     FbChip(text = sessionInfo, textColor = FbColors.Muted)
@@ -305,8 +426,15 @@ fun ChatScreen(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                itemsIndexed(visibleEvents, key = { index, _ -> index }) { _, event ->
-                    ChatEventItem(event)
+                itemsIndexed(visibleEvents, key = { index, _ -> index }) { index, event ->
+                    ChatEventItem(
+                        event = event,
+                        logExpanded = isLogExpanded(index),
+                        logLive = busy &&
+                            !followedByAssistant.getOrElse(index) { false },
+                        thinkDurationSec = thinkDurationSec[index],
+                        onToggleLog = { toggleLog(index) },
+                    )
                 }
                 if (showBusyIndicator) {
                     item(key = "busy-indicator") { BusyIndicator() }
@@ -483,6 +611,24 @@ fun ChatScreen(
                     selection = TextRange(start + insert.length),
                 )
                 focusRequester.requestFocus()
+            },
+        )
+    }
+    if (showModelSheet) {
+        ModelPickerSheet(
+            options = uiState.modelOptions,
+            currentModel = model,
+            onSelect = { index, name ->
+                closeModelSheet()
+                session.selectModel(index, name)
+            },
+            onManual = { name ->
+                closeModelSheet()
+                session.sendManualModel(name)
+            },
+            onDismiss = {
+                closeModelSheet()
+                session.dismissModelPicker()
             },
         )
     }
@@ -737,8 +883,17 @@ private fun IconCircleButton(iconRes: Int, desc: String, onClick: () -> Unit) {
     }
 }
 
+/** Override toggle manual Think/Tool + fase saat toggle ditekan. */
+private data class LogOverride(val expanded: Boolean, val wasFollowed: Boolean)
+
 @Composable
-private fun ChatEventItem(event: ChatEvent) {
+private fun ChatEventItem(
+    event: ChatEvent,
+    logExpanded: Boolean = true,
+    logLive: Boolean = false,
+    thinkDurationSec: Int? = null,
+    onToggleLog: () -> Unit = {},
+) {
     when (event) {
         is ChatEvent.UserMessage -> {
             // Bubble user di KANAN.
@@ -763,26 +918,26 @@ private fun ChatEventItem(event: ChatEvent) {
                 }
             }
         }
-        is ChatEvent.AssistantText -> {
-            // Teks asisten kiri, polos tanpa bubble.
-            SelectionContainer {
-                Text(
-                    event.text,
-                    color = FbColors.Text,
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
-                )
-            }
-        }
+        is ChatEvent.AssistantText -> AssistantBubble(event.text)
         is ChatEvent.ThinkLog -> CollapsibleLog(
             title = event.title,
             body = event.body,
             exitCode = null,
+            isThink = true,
+            expanded = logExpanded,
+            isLive = logLive,
+            durationSec = thinkDurationSec,
+            onToggle = onToggleLog,
         )
         is ChatEvent.ToolLog -> CollapsibleLog(
             title = event.name,
             body = event.detail,
             exitCode = event.exitCode,
+            isThink = false,
+            expanded = logExpanded,
+            isLive = logLive,
+            durationSec = null,
+            onToggle = onToggleLog,
         )
         is ChatEvent.ReviewBlock -> ReviewBlockItem(event.title, event.code)
         // AdLine tidak dirender di transcript (hanya strip bawah composer).
@@ -798,10 +953,153 @@ private fun ChatEventItem(event: ChatEvent) {
     }
 }
 
-/** Baris log collapsible: judul + chevron, isi monospace, pill exit code. */
+/**
+ * Bubble asisten di KIRI: surface dengan radius asimetris (sudut kiri
+ * atas kecil, cermin bubble user), logo kecil di samping, dan ikon
+ * copy kecil di bawah bubble.
+ */
 @Composable
-private fun CollapsibleLog(title: String, body: String, exitCode: Int?) {
-    var expanded by remember { mutableStateOf(false) }
+private fun AssistantBubble(text: String) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.logo),
+            contentDescription = null,
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(26.dp)
+                .clip(RoundedCornerShape(8.dp)),
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.widthIn(max = 312.dp)) {
+            Box(
+                modifier = Modifier
+                    .popIn()
+                    .clip(
+                        RoundedCornerShape(
+                            topStart = 4.dp, topEnd = 18.dp,
+                            bottomStart = 18.dp, bottomEnd = 18.dp,
+                        ),
+                    )
+                    .background(FbColors.Surface)
+                    .border(
+                        1.dp,
+                        FbColors.Border.copy(alpha = 0.4f),
+                        RoundedCornerShape(
+                            topStart = 4.dp, topEnd = 18.dp,
+                            bottomStart = 18.dp, bottomEnd = 18.dp,
+                        ),
+                    )
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        text,
+                        color = FbColors.Text,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+            }
+            if (text.isNotBlank()) {
+                val copyInteraction = remember { MutableInteractionSource() }
+                Row(
+                    modifier = Modifier
+                        .padding(top = 3.dp)
+                        .pressScale(copyInteraction)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = copyInteraction,
+                            indication = null,
+                        ) {
+                            clipboard.setText(AnnotatedString(text))
+                            toast(context, "Disalin")
+                        }
+                        .semantics { contentDescription = "Salin jawaban" }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_copy),
+                        contentDescription = null,
+                        tint = FbColors.Muted,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "Salin",
+                        color = FbColors.Muted,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Judul baris Think/Tool. Saat tertutup Think menjadi "Think · Xs"
+ * (durasi dari judul engine bila ada, selain itu durasi terukur lokal);
+ * saat live judul engine ditampilkan apa adanya.
+ */
+private fun logDisplayTitle(
+    title: String,
+    isThink: Boolean,
+    expanded: Boolean,
+    durationSec: Int?,
+): String {
+    val clean = title.trim()
+    if (expanded) {
+        return clean.ifBlank { if (isThink) "Thinking…" else "Tool" }
+    }
+    if (clean.isBlank()) {
+        return if (isThink && durationSec != null && durationSec > 0) {
+            "Think · ${durationSec}s"
+        } else if (isThink) {
+            "Think"
+        } else {
+            "Tool"
+        }
+    }
+    val hasOwnDuration = clean.contains('·') ||
+        Regex("""\d+\s*(s|detik|m)\b""").containsMatchIn(clean)
+    if (hasOwnDuration || !isThink) {
+        return clean.removeSuffix("…").removeSuffix("...").trim()
+    }
+    val base = if (
+        clean.startsWith("Think", ignoreCase = true) ||
+        clean.startsWith("Berpikir", ignoreCase = true)
+    ) {
+        "Think"
+    } else {
+        clean.removeSuffix("…").removeSuffix("...").trim()
+    }
+    return if (durationSec != null && durationSec > 0) {
+        "$base · ${durationSec}s"
+    } else {
+        base
+    }
+}
+
+/**
+ * Baris log collapsible terkontrol: judul + chevron, isi monospace,
+ * pill exit code. State expanded dimiliki pemanggil (auto-collapse
+ * saat jawaban asisten berikutnya muncul; toggle manual dihormati).
+ */
+@Composable
+private fun CollapsibleLog(
+    title: String,
+    body: String,
+    exitCode: Int?,
+    isThink: Boolean,
+    expanded: Boolean,
+    isLive: Boolean,
+    durationSec: Int?,
+    onToggle: () -> Unit,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -812,13 +1110,22 @@ private fun CollapsibleLog(title: String, body: String, exitCode: Int?) {
     ) {
         Row(
             modifier = Modifier.fillMaxWidth()
-                .clickable { expanded = !expanded }
+                .clickable { onToggle() }
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (isLive && expanded) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(FbColors.Accent),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Text(
-                title,
-                color = FbColors.Muted,
+                logDisplayTitle(title, isThink, expanded, durationSec),
+                color = if (isLive && expanded) FbColors.Accent else FbColors.Muted,
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold,
                 ),
@@ -845,10 +1152,12 @@ private fun CollapsibleLog(title: String, body: String, exitCode: Int?) {
                     .chevronRotate(expanded),
             )
         }
-        if (expanded && body.isNotBlank()) {
+        if (expanded) {
             SelectionContainer {
                 Text(
-                    body,
+                    body.ifBlank {
+                        if (isThink) "Berpikir…" else "Menjalankan…"
+                    },
                     color = FbColors.Muted,
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 15.sp,

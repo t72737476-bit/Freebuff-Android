@@ -64,14 +64,15 @@ class ScreenInterpreterTest {
         // Redraw frame yang sama berkali-kali tidak menggandakan apa pun.
         repeat(3) { result = interpreter.onSnapshot(homeFrame(), emptyList()) }
 
-        assertEquals("DeepSeek V4.1 Flash", result.state.model)
+        assertEquals("DeepSeek V4.1 Flash · High", result.state.model)
         assertEquals("/sdcard/Projects", result.state.path)
         assertNotNull(result.state.adLine)
         assertTrue(result.state.adLine!!.contains("Every streak day earns XP"))
-        assertNotNull(result.state.sessionInfo)
-        assertTrue(result.state.sessionInfo!!.contains("High"))
-        assertTrue(result.state.sessionInfo!!.contains("5:00/5:00"))
-        assertTrue(result.state.sessionInfo!!.contains("streak 1 hari"))
+        // Info sesi hanya sisa jam + streak; mode ada di chip model.
+        assertEquals(
+            "5:00/5:00 jam tersisa · streak 1 hari",
+            result.state.sessionInfo,
+        )
         assertEquals(
             listOf(
                 "Explain this codebase",
@@ -103,7 +104,7 @@ class ScreenInterpreterTest {
         }
         val interpreter = ScreenInterpreter()
         val result = interpreter.onSnapshot(screen.snapshotLines(), emptyList())
-        assertEquals("DeepSeek V4.1 Flash", result.state.model)
+        assertEquals("DeepSeek V4.1 Flash · High", result.state.model)
         assertEquals("/sdcard/Projects", result.state.path)
         assertEquals(3, result.state.suggestions.size)
         assertNoNoise(result.events)
@@ -248,10 +249,8 @@ class ScreenInterpreterTest {
         val reviews = result.events.filterIsInstance<ChatEvent.ReviewBlock>()
         assertTrue(reviews.any { it.code.contains("fun main()") })
         assertTrue(reviews.any { it.code.contains("+ baris baru") })
-        assertTrue(
-            result.events.filterIsInstance<ChatEvent.SystemLine>()
-                .any { it.text.contains("Completed in 12s") },
-        )
+        // "Completed in 12s" bukan baris transcript lagi.
+        assertFalse(eventsText(result.events).contains("Completed in"))
         assertNoNoise(result.events)
     }
 
@@ -364,7 +363,16 @@ class ScreenInterpreterTest {
         assertTrue(text.contains("Halo! Ada yang bisa saya bantu?"))
         assertFalse(text.contains("Do you want to proceed?"))
         assertFalse(text.contains("Explain this codebase"))
-        assertFalse(text.contains("Greeting and waiting"))
+        // Ringkasan think lama tetap ThinkLog historis (bukan
+        // bubble asisten, bukan hilang).
+        assertTrue(
+            result.events.filterIsInstance<ChatEvent.ThinkLog>()
+                .any { it.body.contains("Greeting and waiting") },
+        )
+        assertFalse(
+            result.events.filterIsInstance<ChatEvent.AssistantText>()
+                .any { it.text.contains("Greeting and waiting") },
+        )
     }
 
     @Test
@@ -421,7 +429,7 @@ class ScreenInterpreterTest {
             emptyList(),
             plainFrame,
         )
-        assertEquals("DeepSeek V4.1 Flash", stickyResult.state.model)
+        assertEquals("DeepSeek V4.1 Flash · High", stickyResult.state.model)
         assertEquals("/sdcard/Projects", stickyResult.state.path)
     }
 
@@ -577,5 +585,235 @@ class ScreenInterpreterTest {
         var result = interpreter.onSnapshot(lines, emptyList())
         result = interpreter.onSnapshot(lines, emptyList())
         assertNull(result.state.model)
+    }
+
+    /**
+     * Fixture persis screenshot device v0.2.0: transcript hanya
+     * boleh berisi ThinkLog greeting + bubble asisten (bubble user
+     * "hai" dipegang FreebuffSession, echo-nya dibuang di sini).
+     * Semua baris otomatis CLI — referral, timestamp, status
+     * model, thinking/working, timer+Esc, footer — harus hilang,
+     * chip model "DeepSeek V4.1 Flash · Efficient", dan path
+     * config tidak boleh jadi path proyek.
+     */
+    @Test
+    fun deviceScreenshotLinesProduceCleanTranscript() {
+        val interpreter = ScreenInterpreter()
+        val sent = listOf("hai")
+        val statusLine = "DeepSeek V4.1 Flash Efficient · " +
+            "~/.config/manicode · /model to change · Chat: hai"
+        val header = listOf(
+            "✦ Refer friends 'n earn hours:",
+            "Copy invite link Learn More",
+            "[10:57 AM]",
+            "hai",
+            statusLine,
+            "Greeting and waiting for the user to describe their request.",
+        )
+        val sessionLine = "Fast · 5:00/5:00 hours remaining · 2 day streak"
+
+        var result = interpreter.onSnapshot(
+            header + listOf(
+                "thinking...",
+                "1s ■ Esc",
+                "│ Add to the current task │",
+                sessionLine,
+                "↑↓ for history",
+            ),
+            sent,
+        )
+        assertTrue(result.state.busy)
+        assertEquals("DeepSeek V4.1 Flash · Efficient", result.state.model)
+
+        result = interpreter.onSnapshot(
+            header + listOf(
+                "thinking...",
+                "2s ■ Esc",
+                "working...",
+                "│ Add to the current task │",
+                sessionLine,
+                "↑↓ for history",
+            ),
+            sent,
+        )
+        assertTrue(result.state.busy)
+
+        val doneFrame = listOf(
+            "✦ Refer friends 'n earn hours:",
+            "Copy invite link Learn More",
+            "[10:57 AM]",
+            "hai",
+            "DeepSeek V4.1 Flash Efficient · ~/.config/manicode · " +
+                "/model to change · Chat: Hai",
+            "Greeting and waiting for the user to describe their request.",
+            "Halo! Ada yang bisa saya bantu?",
+            "• 2s • △ ▽",
+            "│ Enter a coding task │",
+            sessionLine,
+            "↑↓ for history",
+        )
+        result = interpreter.onSnapshot(doneFrame, sent)
+        // Redraw frame selesai berkali-kali tidak menggandakan apa pun.
+        repeat(3) { result = interpreter.onSnapshot(doneFrame, sent) }
+
+        assertFalse(result.state.busy)
+        // Hanya ThinkLog + bubble asisten; tidak ada event lain.
+        assertEquals(2, result.events.size)
+        val think = result.events.filterIsInstance<ChatEvent.ThinkLog>()
+        assertEquals(1, think.size)
+        assertEquals(
+            "Greeting and waiting for the user to describe their request.",
+            think[0].body,
+        )
+        assertEquals(2, think[0].durationSeconds)
+        val assistants =
+            result.events.filterIsInstance<ChatEvent.AssistantText>()
+        assertEquals(1, assistants.size)
+        assertEquals("Halo! Ada yang bisa saya bantu?", assistants[0].text)
+        assertTrue(
+            result.events.filterIsInstance<ChatEvent.UserMessage>().isEmpty(),
+        )
+
+        val text = eventsText(result.events)
+        for (noise in listOf(
+            "Refer friends", "earn hours", "Copy invite link",
+            "Learn More", "[10:57 AM]", "10:57", "/model to change",
+            "Chat: hai", "Chat: Hai", "manicode", "thinking",
+            "working", "Esc", "△", "▽", "for history",
+            "hours remaining", "day streak",
+        )) {
+            assertFalse("noise bocor: $noise dalam:\n$text", text.contains(noise))
+        }
+        // Echo user tidak jadi bubble asisten.
+        assertFalse(assistants.any { it.text.trim().equals("hai", true) })
+
+        // Chip model + sesi benar; path config ditolak (UI jatuh
+        // ke proyek bawaan /sdcard/Projects).
+        assertEquals("DeepSeek V4.1 Flash · Efficient", result.state.model)
+        assertEquals(
+            "5:00/5:00 jam tersisa · streak 2 hari",
+            result.state.sessionInfo,
+        )
+        assertNull(result.state.path)
+        assertFalse(result.state.modelPickerVisible)
+        assertTrue(result.state.modelOptions.isEmpty())
+    }
+
+    @Test
+    fun statusPathRejectsConfigAndUsesGuestProject() {
+        val interpreter = ScreenInterpreter()
+        var result = interpreter.onSnapshot(
+            listOf(
+                "DeepSeek V4.1 Flash Efficient · /root/.config/manicode · " +
+                    "/model to change · Chat: hai",
+                "│ Enter a coding task │",
+            ),
+            listOf("hai"),
+        )
+        assertNull(result.state.path)
+        assertEquals("DeepSeek V4.1 Flash · Efficient", result.state.model)
+
+        result = interpreter.onSnapshot(
+            listOf(
+                "DeepSeek V4.1 Flash Efficient · /sdcard/Projects · " +
+                    "/model to change · Chat: hai",
+                "│ Enter a coding task │",
+            ),
+            listOf("hai"),
+        )
+        assertEquals("/sdcard/Projects", result.state.path)
+
+        // Path host storage dinormalisasi ke guest.
+        val hostInterpreter = ScreenInterpreter()
+        val hostResult = hostInterpreter.onSnapshot(
+            listOf(
+                "DeepSeek V4.1 Flash Efficient · " +
+                    "/storage/emulated/0/Projects · /model to change",
+                "│ Enter a coding task │",
+            ),
+            emptyList(),
+        )
+        assertEquals("/sdcard/Projects", hostResult.state.path)
+    }
+
+    @Test
+    fun modelPickerDetectedFromFrameAndClearsWhenClosed() {
+        val interpreter = ScreenInterpreter()
+        val pickerFrame = listOf(
+            "Select a model",
+            "❯ DeepSeek V4.1 Flash · Efficient (current)",
+            "  Model Alpha Pro · High",
+            "  Model Beta Mini - Fast",
+            "↑↓ to navigate · Enter to select · Esc to cancel",
+        )
+        var result = interpreter.onSnapshot(pickerFrame, listOf("/model"))
+        assertTrue(result.state.modelPickerVisible)
+        assertEquals(3, result.state.modelOptions.size)
+        assertEquals("DeepSeek V4.1 Flash", result.state.modelOptions[0].name)
+        assertTrue(result.state.modelOptions[0].selected)
+        assertEquals("Efficient", result.state.modelOptions[0].detail)
+        assertEquals("Model Alpha Pro", result.state.modelOptions[1].name)
+        assertFalse(result.state.modelOptions[1].selected)
+        assertEquals("High", result.state.modelOptions[1].detail)
+        assertEquals("Model Beta Mini", result.state.modelOptions[2].name)
+        assertEquals("Fast", result.state.modelOptions[2].detail)
+        assertFalse(result.state.busy)
+        // Baris picker tidak masuk transcript.
+        val pickerText = eventsText(result.events)
+        assertFalse(pickerText.contains("Select a model"))
+        assertFalse(pickerText.contains("Model Alpha Pro"))
+
+        // Picker tertutup: opsi hilang dari state.
+        val chatFrame = listOf(
+            "Halo! Ada yang bisa saya bantu?",
+            "│ Enter a coding task │",
+        )
+        result = interpreter.onSnapshot(
+            pickerFrame + chatFrame,
+            listOf("/model"),
+            chatFrame,
+        )
+        assertFalse(result.state.modelPickerVisible)
+        assertTrue(result.state.modelOptions.isEmpty())
+        // Sisa picker di scrollback tetap tidak masuk transcript.
+        assertFalse(eventsText(result.events).contains("Model Alpha Pro"))
+        assertTrue(
+            eventsText(result.events)
+                .contains("Halo! Ada yang bisa saya bantu?"),
+        )
+    }
+
+    @Test
+    fun modelPickerRadioMarkersAndNoFalsePositiveFromStatus() {
+        val radio = ScreenInterpreter()
+        val radioResult = radio.onSnapshot(
+            listOf(
+                "Choose model:",
+                "● DeepSeek V4.1 Flash",
+                "○ Model Alpha Pro",
+                "○ Model Beta Mini",
+            ),
+            emptyList(),
+        )
+        assertTrue(radioResult.state.modelPickerVisible)
+        assertEquals(3, radioResult.state.modelOptions.size)
+        assertTrue(radioResult.state.modelOptions[0].selected)
+        assertFalse(radioResult.state.modelOptions[1].selected)
+
+        // Baris status "/model to change" bukan judul picker, dan
+        // daftar bullet asisten sesudahnya bukan opsi model.
+        val status = ScreenInterpreter()
+        val statusResult = status.onSnapshot(
+            listOf(
+                "DeepSeek V4.1 Flash Efficient · /sdcard/Projects · " +
+                    "/model to change · Chat: hai",
+                "● Poin pertama penjelasan",
+                "● Poin kedua penjelasan",
+                "│ Enter a coding task │",
+            ),
+            listOf("hai"),
+        )
+        assertFalse(statusResult.state.modelPickerVisible)
+        assertTrue(statusResult.state.modelOptions.isEmpty())
     }
 }

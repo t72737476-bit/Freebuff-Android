@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -24,10 +25,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,17 +46,24 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.rofscit.freebuff.R
+import app.rofscit.freebuff.engine.EngineBackup
 import app.rofscit.freebuff.engine.LoginManager
 import app.rofscit.freebuff.engine.ProfileInfo
 import app.rofscit.freebuff.engine.SessionHistory
+import app.rofscit.freebuff.ui.GuestPaths
 import app.rofscit.freebuff.ui.Lang
 import app.rofscit.freebuff.ui.LocalStrings
 import app.rofscit.freebuff.ui.Prefs
+import app.rofscit.freebuff.ui.components.FbButton
 import app.rofscit.freebuff.ui.components.FbGhostButton
 import app.rofscit.freebuff.ui.components.OnResumeEffect
+import app.rofscit.freebuff.ui.components.formatBytes
+import app.rofscit.freebuff.ui.components.formatDate
 import app.rofscit.freebuff.ui.components.openUrl
 import app.rofscit.freebuff.ui.components.toast
 import app.rofscit.freebuff.ui.motion.animatedBarFraction
@@ -83,6 +93,12 @@ fun ProfileScreen(
     var usage by remember { mutableStateOf<List<Int>>(List(7) { 0 }) }
     var photoTick by remember { mutableIntStateOf(0) }
     var photoPath by remember { mutableStateOf(Prefs.photoPath(context)) }
+    // Backup data engine.
+    var backupBusy by remember { mutableStateOf<String?>(null) }
+    var backupStatus by remember { mutableStateOf<String?>(null) }
+    var backupIsError by remember { mutableStateOf(false) }
+    var showImportPicker by remember { mutableStateOf(false) }
+    var pendingImport by remember { mutableStateOf<File?>(null) }
 
     fun refresh() {
         loggedIn = loginManager.isLoggedIn()
@@ -132,6 +148,59 @@ fun ProfileScreen(
             refresh()
             if (ok || loggedIn) toast(context, "Login berhasil")
             else toast(context, "Login belum selesai")
+        }
+    }
+
+    fun exportBackup() {
+        if (backupBusy != null) return
+        backupBusy = "Mengekspor backup…"
+        backupStatus = null
+        scope.launch {
+            val result = runCatching { EngineBackup.exportBackup(context) }
+                .getOrElse { Result.failure(it) }
+            backupBusy = null
+            result.fold(
+                onSuccess = { file ->
+                    val guest = GuestPaths.toGuestDisplay(file.absolutePath)
+                        ?: "/sdcard/FreebuffBackup/${file.name}"
+                    backupIsError = false
+                    backupStatus = "Backup tersimpan: $guest " +
+                        "(${formatBytes(file.length())})"
+                    toast(context, "Backup berhasil diekspor")
+                },
+                onFailure = { error ->
+                    backupIsError = true
+                    backupStatus = "Ekspor gagal: " +
+                        (error.message ?: "kesalahan tidak diketahui")
+                    toast(context, "Ekspor backup gagal")
+                },
+            )
+        }
+    }
+
+    fun importBackup(file: File) {
+        if (backupBusy != null) return
+        backupBusy = "Mengimpor backup…"
+        backupStatus = null
+        scope.launch {
+            val result = runCatching { EngineBackup.importBackup(context, file) }
+                .getOrElse { Result.failure(it) }
+            backupBusy = null
+            result.fold(
+                onSuccess = {
+                    backupIsError = false
+                    backupStatus = "Impor selesai dari ${file.name}. " +
+                        "Tutup dan buka lagi aplikasi agar data baru terbaca."
+                    refresh()
+                    toast(context, "Backup berhasil diimpor")
+                },
+                onFailure = { error ->
+                    backupIsError = true
+                    backupStatus = "Impor gagal: " +
+                        (error.message ?: "kesalahan tidak diketahui")
+                    toast(context, "Impor backup gagal")
+                },
+            )
         }
     }
 
@@ -252,6 +321,70 @@ fun ProfileScreen(
             }
         }
 
+        Spacer(Modifier.height(16.dp))
+
+        // Backup data engine: untuk pindah/update aplikasi.
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .staggerIn(3)
+                .clip(RoundedCornerShape(20.dp))
+                .background(FbColors.Surface)
+                .border(1.dp, FbColors.Border.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                .padding(18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_zip), contentDescription = null,
+                    tint = FbColors.Accent, modifier = Modifier.size(21.dp))
+                Spacer(Modifier.width(10.dp))
+                Text("Backup data engine", color = FbColors.Text,
+                    style = MaterialTheme.typography.titleMedium)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Simpan data engine ke berkas zip di /sdcard/FreebuffBackup, " +
+                    "lalu impor lagi setelah update atau pindah HP agar " +
+                    "tidak perlu menyiapkan ulang dari awal. Berkas backup " +
+                    "bersifat pribadi — jangan dibagikan.",
+                color = FbColors.Muted,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Spacer(Modifier.height(14.dp))
+            FbButton(
+                text = "Ekspor backup",
+                iconRes = R.drawable.ic_zip,
+                onClick = ::exportBackup,
+                enabled = backupBusy == null,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(10.dp))
+            FbGhostButton(
+                text = "Impor backup",
+                iconRes = R.drawable.ic_folder,
+                onClick = { showImportPicker = true },
+                enabled = backupBusy == null,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (backupBusy != null) {
+                Spacer(Modifier.height(14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        color = FbColors.Accent, modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(backupBusy!!, color = FbColors.Muted,
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+            } else if (backupStatus != null) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    backupStatus!!,
+                    color = if (backupIsError) FbColors.Danger else FbColors.Accent,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+
         if (loggedIn) {
             Spacer(Modifier.height(16.dp))
             FbGhostButton(
@@ -267,11 +400,166 @@ fun ProfileScreen(
                         toast(context, "Sudah logout")
                     }
                 },
-                modifier = Modifier.fillMaxWidth().staggerIn(3),
+                modifier = Modifier.fillMaxWidth().staggerIn(4),
             )
         }
         Spacer(Modifier.height(12.dp))
     }
+
+    if (showImportPicker) {
+        ImportBackupDialog(
+            onDismiss = { showImportPicker = false },
+            onPick = { file ->
+                showImportPicker = false
+                pendingImport = file
+            },
+        )
+    }
+    pendingImport?.let { file ->
+        AlertDialog(
+            onDismissRequest = { pendingImport = null },
+            containerColor = FbColors.Surface,
+            title = {
+                Text("Impor backup ini?", color = FbColors.Text,
+                    style = MaterialTheme.typography.titleMedium)
+            },
+            text = {
+                Text(
+                    "${file.name} (${formatBytes(file.length())})\n\n" +
+                        "Data engine saat ini akan diganti dengan isi " +
+                        "backup. Pastikan aplikasi tidak sedang menjalankan " +
+                        "chat.",
+                    color = FbColors.Muted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingImport = null
+                    importBackup(file)
+                }) {
+                    Text("Impor", color = FbColors.Accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingImport = null }) {
+                    Text(LocalStrings.current.cancel, color = FbColors.Muted)
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Pemilih berkas backup sederhana: daftar .zip di
+ * /sdcard/FreebuffBackup (terbaru dulu) dengan ukuran dan tanggal.
+ */
+@Composable
+private fun ImportBackupDialog(
+    onDismiss: () -> Unit,
+    onPick: (File) -> Unit,
+) {
+    var files by remember { mutableStateOf<List<File>?>(null) }
+    LaunchedEffect(Unit) {
+        files = withContext(Dispatchers.IO) {
+            val dir = GuestPaths.sdcardHostFile("/sdcard/FreebuffBackup")
+            runCatching {
+                dir.listFiles()
+                    ?.filter { it.isFile && it.name.lowercase().endsWith(".zip") }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?: emptyList()
+            }.getOrDefault(emptyList())
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = FbColors.Surface,
+        title = {
+            Column {
+                Text("Pilih berkas backup", color = FbColors.Text,
+                    style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "/sdcard/FreebuffBackup",
+                    color = FbColors.Muted,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                )
+            }
+        },
+        text = {
+            when {
+                files == null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        color = FbColors.Accent, modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("Membaca folder backup…", color = FbColors.Muted,
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+                files!!.isEmpty() -> Text(
+                    "Belum ada berkas backup (.zip) di folder ini. " +
+                        "Ekspor backup dulu, atau salin berkas backup ke " +
+                        "/sdcard/FreebuffBackup.",
+                    color = FbColors.Muted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                else -> Column(
+                    modifier = Modifier
+                        .heightIn(max = 340.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    files!!.forEach { file ->
+                        val interaction = remember { MutableInteractionSource() }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .pressScale(interaction, pressedScale = 0.985f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(
+                                    interactionSource = interaction,
+                                    indication = null,
+                                ) { onPick(file) }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_zip),
+                                contentDescription = null,
+                                tint = FbColors.Accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    file.name,
+                                    color = FbColors.Text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "${formatBytes(file.length())} · " +
+                                        formatDate(file.lastModified()),
+                                    color = FbColors.Muted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(LocalStrings.current.cancel, color = FbColors.Muted)
+            }
+        },
+    )
 }
 
 @Composable

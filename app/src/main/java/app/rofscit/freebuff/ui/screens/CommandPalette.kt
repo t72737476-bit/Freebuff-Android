@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,13 +51,16 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.rofscit.freebuff.R
+import app.rofscit.freebuff.engine.ModelOption
 import app.rofscit.freebuff.engine.PermissionPrompt
+import app.rofscit.freebuff.ui.GuestPaths
 import app.rofscit.freebuff.ui.components.FbButton
 import app.rofscit.freebuff.ui.components.FbGhostButton
 import app.rofscit.freebuff.ui.motion.pressScale
 import app.rofscit.freebuff.ui.theme.FbColors
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
@@ -70,7 +75,8 @@ data class FbCommand(
 )
 
 val FreebuffCommands: List<FbCommand> = listOf(
-    FbCommand("/model", "Ganti model AI", needsArg = true),
+    // /model membuka sheet pemilih model native (bukan argumen composer).
+    FbCommand("/model", "Pilih model AI"),
     FbCommand("/plan", "Buat rencana sebelum mengerjakan"),
     FbCommand("/review", "Review perubahan kode"),
     FbCommand("/new", "Mulai chat baru"),
@@ -293,7 +299,9 @@ fun FilePickerSheet(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                cwd.absolutePath,
+                // Selalu path guest, bukan path host rootfs/storage.
+                GuestPaths.toGuestDisplay(cwd.absolutePath)
+                    ?: GuestPaths.DEFAULT_PROJECT_GUEST,
                 color = FbColors.Muted,
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontFamily = FontFamily.Monospace,
@@ -508,6 +516,226 @@ fun PermissionDialog(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Sheet native "Pilih model" untuk command /model.
+ *
+ * Alur: pemanggil memanggil session.requestModelPicker() lalu sheet ini
+ * langsung tampil (tidak pernah diam tanpa UI). Bila [options] dari
+ * engine terisi, daftar model ditampilkan (yang aktif ditandai) dan
+ * ketuk baris -> [onSelect]. Bila dalam ~4 detik [options] masih
+ * kosong, sheet menampilkan model terdeteksi saat ini + input manual
+ * nama model -> [onManual]. Batal / geser turun / ketuk luar ->
+ * [onDismiss] (pemanggil meneruskannya ke session.dismissModelPicker()).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ModelPickerSheet(
+    options: List<ModelOption>,
+    currentModel: String?,
+    onSelect: (index: Int, name: String) -> Unit,
+    onManual: (name: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var manualName by remember { mutableStateOf("") }
+    var showManual by remember { mutableStateOf(false) }
+    var timedOut by remember { mutableStateOf(false) }
+    val latestOptions by rememberUpdatedState(options)
+
+    // Daftar model dari TUI bisa butuh waktu; jangan biarkan user
+    // menatap spinner selamanya — sesudah ~4 detik tawarkan manual.
+    LaunchedEffect(Unit) {
+        delay(4_000)
+        if (latestOptions.isEmpty()) timedOut = true
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = FbColors.Surface,
+        contentColor = FbColors.Text,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+        ) {
+            Text(
+                "Pilih model",
+                color = FbColors.Text,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (!currentModel.isNullOrBlank()) {
+                    "Model saat ini: $currentModel"
+                } else {
+                    "Model saat ini belum terdeteksi."
+                },
+                color = FbColors.Muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(14.dp))
+
+            when {
+                options.isNotEmpty() -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(options.size) { index ->
+                            ModelOptionRow(
+                                option = options[index],
+                                onClick = { onSelect(index, options[index].name) },
+                            )
+                        }
+                    }
+                    if (!showManual) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Ketik nama model manual",
+                            color = FbColors.Accent,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showManual = true }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+                !timedOut -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            color = FbColors.Accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            "Memuat daftar model dari Freebuff…",
+                            color = FbColors.Muted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+                else -> {
+                    Text(
+                        "Daftar model belum terbaca dari Freebuff. " +
+                            "Ketik nama modelnya langsung:",
+                        color = FbColors.Muted,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+
+            if (showManual || (options.isEmpty() && timedOut)) {
+                Spacer(Modifier.height(12.dp))
+                TextField(
+                    value = manualName,
+                    onValueChange = { manualName = it },
+                    placeholder = {
+                        Text("Nama model…", color = FbColors.Muted)
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .border(
+                            1.dp,
+                            FbColors.Border.copy(alpha = 0.5f),
+                            RoundedCornerShape(14.dp),
+                        ),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = FbColors.Bg,
+                        unfocusedContainerColor = FbColors.Bg,
+                        disabledContainerColor = FbColors.Bg,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        cursorColor = FbColors.Accent,
+                        focusedTextColor = FbColors.Text,
+                        unfocusedTextColor = FbColors.Text,
+                    ),
+                )
+                Spacer(Modifier.height(12.dp))
+                FbButton(
+                    text = "Kirim",
+                    onClick = { onManual(manualName.trim()) },
+                    enabled = manualName.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+            FbGhostButton(
+                text = "Batal",
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelOptionRow(option: ModelOption, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val detail = option.detail?.takeIf { it.isNotBlank() }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pressScale(interaction, pressedScale = 0.985f)
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                if (option.selected) FbColors.SurfaceRaised else FbColors.Bg,
+            )
+            .border(
+                1.dp,
+                if (option.selected) FbColors.Accent.copy(alpha = 0.7f)
+                else FbColors.Border.copy(alpha = 0.4f),
+                RoundedCornerShape(14.dp),
+            )
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                option.name,
+                color = FbColors.Text,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (option.selected) {
+                    FontWeight.Bold
+                } else {
+                    FontWeight.Normal
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (detail != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    detail,
+                    color = FbColors.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (option.selected) {
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                painterResource(R.drawable.ic_check),
+                contentDescription = "Model aktif",
+                tint = FbColors.Accent,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

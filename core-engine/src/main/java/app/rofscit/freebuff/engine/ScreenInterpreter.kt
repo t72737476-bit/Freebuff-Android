@@ -32,12 +32,29 @@ package app.rofscit.freebuff.engine
  * asisten berurutan digabung jadi satu AssistantText saat render,
  * jadi paragraf yang tumbuh tetap satu bubble.
  *
- * Spinner thinking varian apa pun (thinking/hinking/tinking/
- * thnking/thiking/...) tidak pernah jadi baris transcript: selama
- * busy ada tepat satu ThinkLog live, yang bodynya diisi kalimat
- * status think di dekat spinner (mis. "Greeting and waiting for
- * the first task."). Saat busy berakhir, body itu di-commit sekali
- * sebagai ThinkLog historis.
+ * Spinner thinking/working varian apa pun (thinking/hinking/
+ * tinking/thnking/thiking/working...) tidak pernah jadi baris
+ * transcript. Kalimat ringkasan think (mis. "Greeting and waiting
+ * for the user to describe their request.") selalu masuk ThinkLog
+ * collapsible, tidak pernah bubble asisten, di mana pun posisinya
+ * terhadap spinner; selama busy ada satu ThinkLog live tambahan
+ * sebagai indikator. Durasi think diambil dari baris timer
+ * ("2s ■ Esc", footer "• 2s • △ ▽", "Completed in 2s").
+ *
+ * Baris otomatis CLI lain juga dibuang dari transcript: referral/
+ * invite ("✦ Refer friends 'n earn hours:", "Copy invite link
+ * Learn More"), timestamp "[10:57 AM]", echo pesan user, baris
+ * status model ("/model to change" maupun "/ model to change",
+ * segmen "Chat: …", path config "~/.config/manicode"), footer
+ * durasi/ikon, dan petunjuk "… for history". Chip model diekstrak
+ * dari segmen pertama baris status plus mode-nya (mis.
+ * "DeepSeek V4.1 Flash · Efficient"); path proyek hanya dari
+ * segmen path status yang layak (bukan folder config).
+ *
+ * Layar picker `/model` di frame aktif (judul mengandung "model"
+ * + daftar opsi berpenanda ❯/>/●/○) diekstrak ke
+ * ChatUiState.modelOptions/modelPickerVisible dan baris-barisnya
+ * tidak masuk transcript.
  *
  * Event user tidak dibuat di sini (bubble user dipegang sesi/UI);
  * echo pesan yang sudah dikirim ([sentMessages]) dibuang dari
@@ -65,6 +82,8 @@ class ScreenInterpreter {
         val title: String? = null,
         val exitCode: Int? = null,
         val rawIndex: Int = -1,
+        /** Durasi think (detik) untuk Kind.THINK, diisi dari timer. */
+        var durationSeconds: Int? = null,
     ) {
         val key: String get() = "${kind.name}\u0000${title ?: ""}\u0000$text\u0000${exitCode ?: ""}"
     }
@@ -88,18 +107,15 @@ class ScreenInterpreter {
     private var suppressedPermissionHash: Int? = null
     private var suppressedPermissionUntilMs: Long = 0L
 
-    // Keadaan think live.
-    private var wasBusy = false
-    private var liveThinkBody: String? = null
-    private var lastThinkStatus: String? = null
+    /** Durasi think turn ini (detik, nilai timer terbesar terlihat). */
+    private var thinkDurationSeconds: Int? = null
 
     // State lengket: tidak hilang hanya karena satu frame redraw
     // tidak memuat baris statusnya.
     private var stickyModel: String? = null
+    private var modelMode: String? = null
     private var stickyPath: String? = null
     private var stickyAd: String? = null
-    private var speedTier: String? = null
-    private var effort: String? = null
     private var hoursRemaining: String? = null
     private var streakDays: Int? = null
 
@@ -112,14 +128,11 @@ class ScreenInterpreter {
         lastPermission = null
         suppressedPermissionHash = null
         suppressedPermissionUntilMs = 0L
-        wasBusy = false
-        liveThinkBody = null
-        lastThinkStatus = null
+        thinkDurationSeconds = null
         stickyModel = null
+        modelMode = null
         stickyPath = null
         stickyAd = null
-        speedTier = null
-        effort = null
         hoursRemaining = null
         streakDays = null
     }
@@ -131,7 +144,7 @@ class ScreenInterpreter {
      */
     fun clearTranscript() {
         committed.clear()
-        liveThinkBody = null
+        thinkDurationSeconds = null
         lastPermission = null
         suppressedPermissionHash = null
         suppressedPermissionUntilMs = 0L
@@ -149,6 +162,8 @@ class ScreenInterpreter {
      * stabil.
      */
     fun onUserTurn() {
+        // Timer turn sebelumnya tidak boleh menempel ke think baru.
+        thinkDurationSeconds = null
         committedCounts.clear()
         var prevNonBlankKey: String? = null
         for (line in lastStableCandidates) {
@@ -191,8 +206,11 @@ class ScreenInterpreter {
         frameLines: List<String> = lines,
     ): Interpreted {
         val cleaned = lines.map { cleanLine(it) }
-        val stripped = cleaned.map { stripBorder(it) }
-        val frameStripped = frameLines.map { stripBorder(cleanLine(it)) }
+        // Timestamp "[10:57 AM]" (sendiri / awalan / akhiran) bukan
+        // konten: buang sebelum klasifikasi & ekstraksi state.
+        val stripped = cleaned.map { stripTimestamp(stripBorder(it)) }
+        val frameStripped =
+            frameLines.map { stripTimestamp(stripBorder(cleanLine(it))) }
         val sentNormalized = sentMessages
             .flatMap { it.lines() }
             .map { normalize(it) }
@@ -217,21 +235,20 @@ class ScreenInterpreter {
             extracted.spinnerIndices.map { it + offset }
         } ?: emptyList()
 
-        val classification = classify(
+        // Durasi think dari timer frame aktif (nilai terbesar turn ini).
+        extracted.thinkDurationSeconds?.let { seconds ->
+            val current = thinkDurationSeconds
+            if (current == null || seconds > current) {
+                thinkDurationSeconds = seconds
+            }
+        }
+
+        val content = classify(
             cleaned = cleaned,
             stripped = stripped,
             consumed = consumed,
             sentNormalized = sentNormalized,
-            busy = busy,
-            spinnerIndices = spinnerIndices,
-            frameStartIndex = frameOffset ?: Int.MAX_VALUE,
         )
-        val content = classification.content
-        val thinkStatus = classification.thinkStatus
-        if (thinkStatus != null) {
-            liveThinkBody = thinkStatus
-            lastThinkStatus = thinkStatus
-        }
 
         // Streaming sempat berhenti (baris ter-commit) lalu lanjut:
         // tarik baris committed terakhir kembali bila baris kandidat
@@ -264,24 +281,17 @@ class ScreenInterpreter {
         commitStable(stableLines)
         lastStableCandidates = stableLines
 
-        // Busy berakhir: commit body think live sekali sebagai historis.
-        if (wasBusy && !busy) {
-            val body = liveThinkBody?.takeIf { it.isNotBlank() }
-            if (body != null) {
-                commitStable(listOf(ContentLine(Kind.THINK, body)))
-            }
-            liveThinkBody = null
-        }
-
-        // Susun urutan live: ThinkLog live vs baris live, menurut
-        // posisi aslinya di layar (spinner biasanya di bawah konten).
+        // Susun urutan live: ThinkLog live (indikator busy, body
+        // kosong; ringkasan think asli adalah baris THINK konten)
+        // vs baris live, menurut posisi aslinya di layar (spinner
+        // biasanya di bawah konten). Render menggabungkan ThinkLog
+        // yang berurutan, jadi indikator tidak menggandakan ringkasan.
         val sequence = committed.toMutableList()
-        val thinkRawIndex = classification.thinkStatusIndex
-            ?: spinnerIndices.firstOrNull()
+        val thinkRawIndex = spinnerIndices.firstOrNull()
         if (busy) {
             val thinkLine = ContentLine(
                 kind = Kind.THINK,
-                text = liveThinkBody ?: "",
+                text = "",
                 rawIndex = thinkRawIndex ?: Int.MAX_VALUE,
             )
             if (liveLine == null) {
@@ -297,18 +307,43 @@ class ScreenInterpreter {
             sequence.add(liveLine)
         }
 
+        // Tempelkan durasi ke ThinkLog turn ini: baris THINK yang
+        // masih tampil di snapshot ini (atau indikator live saat
+        // busy), bukan ThinkLog lama yang hanya ada di committed.
+        val duration = thinkDurationSeconds
+        if (duration != null) {
+            // Baris THINK committed adalah instance snapshot lama,
+            // jadi cocokkan lewat kunci teksnya dengan THINK yang
+            // masih tampil di snapshot ini.
+            val contentThinkKeys = content
+                .filter { it.kind == Kind.THINK }
+                .map { it.key }
+                .toSet()
+            val target = sequence.lastOrNull { line ->
+                line.kind == Kind.THINK &&
+                    (busy || line.key in contentThinkKeys)
+            }
+            if (target != null &&
+                (target.durationSeconds == null ||
+                    duration > target.durationSeconds!!)
+            ) {
+                target.durationSeconds = duration
+            }
+        }
+
         prevContentCounts = content.groupingBy { it.key }.eachCount()
         prevLastContentKey = lastContent?.key
-        wasBusy = busy
 
         val state = ChatUiState(
-            model = stickyModel,
+            model = modelChip(),
             sessionInfo = sessionInfo(),
             adLine = stickyAd,
             suggestions = if (busy) emptyList() else extracted.suggestions,
             permission = extracted.permission,
             busy = busy,
             path = stickyPath,
+            modelOptions = extracted.modelOptions,
+            modelPickerVisible = extracted.modelPickerVisible,
         )
         return Interpreted(events = render(sequence), state = state)
     }
@@ -387,15 +422,37 @@ class ScreenInterpreter {
                 }
                 Kind.THINK -> {
                     val last = events.lastOrNull()
-                    if (!breakBeforeNext && last is ChatEvent.ThinkLog) {
+                    // ThinkLog berurutan digabung jadi satu blok
+                    // collapsible; indikator live ber-body kosong juga
+                    // digabung walau ada baris kosong di antaranya,
+                    // tetapi dua ringkasan think yang terpisah baris
+                    // kosong (mis. beda turn) tetap blok sendiri.
+                    if (last is ChatEvent.ThinkLog &&
+                        (!breakBeforeNext || last.body.isBlank() ||
+                            line.text.isBlank())
+                    ) {
                         val body = when {
                             last.body.isBlank() -> line.text
                             line.text.isBlank() || last.body.endsWith(line.text) -> last.body
                             else -> last.body + "\n" + line.text
                         }
-                        events[events.lastIndex] = ChatEvent.ThinkLog(last.title, body)
+                        val mergedDuration = listOfNotNull(
+                            last.durationSeconds,
+                            line.durationSeconds,
+                        ).maxOrNull()
+                        events[events.lastIndex] = ChatEvent.ThinkLog(
+                            last.title,
+                            body,
+                            mergedDuration,
+                        )
                     } else {
-                        events.add(ChatEvent.ThinkLog("Think", line.text))
+                        events.add(
+                            ChatEvent.ThinkLog(
+                                "Think",
+                                line.text,
+                                line.durationSeconds,
+                            ),
+                        )
                     }
                     breakBeforeNext = false
                 }
@@ -441,6 +498,9 @@ class ScreenInterpreter {
         val consumed: Set<Int>,
         val spinnerIndices: List<Int>,
         val suggestions: List<String>,
+        val modelOptions: List<ModelOption> = emptyList(),
+        val modelPickerVisible: Boolean = false,
+        val thinkDurationSeconds: Int? = null,
     )
 
     /**
@@ -456,6 +516,7 @@ class ScreenInterpreter {
         val consumed = mutableSetOf<Int>()
         val spinnerIndices = mutableListOf<Int>()
         var busy = false
+        var thinkDurationSeconds: Int? = null
         // Saran tidak lengket: hanya dari frame saat ini.
         var suggestions: List<String> = emptyList()
 
@@ -476,6 +537,9 @@ class ScreenInterpreter {
                 busy = true
             }
 
+            // Timer think: "1s ■ Esc", footer "• 2s • △ ▽",
+            // "Completed in 2s". Hanya dari frame (commitState);
+            // salinan lama di scrollback tidak menghidupkan durasi.
             if (commitState) {
                 extractModelAndSession(line)
                 extractPath(line)
@@ -484,10 +548,21 @@ class ScreenInterpreter {
                         "${match.groupValues[1]}/${match.groupValues[2]} jam tersisa"
                 }
                 STREAK_REGEX.find(line)?.let { match ->
-                    streakDays = match.groupValues[1].toIntOrNull()
+                    streakDays = match.groupValues.drop(1)
+                        .firstOrNull { it.isNotEmpty() }?.toIntOrNull()
+                }
+                timerSecondsIn(line)?.let { seconds ->
+                    val current = thinkDurationSeconds
+                    if (current == null || seconds > current) {
+                        thinkDurationSeconds = seconds
+                    }
                 }
             }
-            if (line.contains(GIFT)) {
+            if (REFERRAL_REGEX.containsMatchIn(line)) {
+                // Referral/invite dibuang total: bukan transcript,
+                // bukan strip iklan.
+                consumed.add(index)
+            } else if (line.contains(GIFT)) {
                 val ad = line.substring(line.indexOf(GIFT)).trim()
                 if (commitState && ad.length > GIFT.length) stickyAd = ad
                 consumed.add(index)
@@ -534,6 +609,13 @@ class ScreenInterpreter {
             }
         }
 
+        // Picker model: hanya frame aktif yang menentukan state
+        // tampil; panggilan scrollback (commitState=false) hanya
+        // menyumbang indeks consumed agar baris picker lama tidak
+        // masuk transcript.
+        val pickerOptions = extractModelPicker(stripped, consumed)
+        val modelPickerVisible = commitState && pickerOptions.isNotEmpty()
+
         var permission = extractPermission(stripped, consumed)
         if (commitState) {
             if (permission != null) lastPermission = permission
@@ -549,6 +631,7 @@ class ScreenInterpreter {
             }
         }
         if (permission != null) busy = false // menunggu user, bukan bekerja
+        if (modelPickerVisible) busy = false // picker menunggu pilihan user
 
         return Extracted(
             busy = busy,
@@ -556,85 +639,325 @@ class ScreenInterpreter {
             consumed = consumed,
             spinnerIndices = spinnerIndices,
             suggestions = suggestions,
+            modelOptions = if (modelPickerVisible) pickerOptions else emptyList(),
+            modelPickerVisible = modelPickerVisible,
+            thinkDurationSeconds = thinkDurationSeconds,
         )
     }
 
+    /**
+     * Ekstrak model + mode HANYA dari baris status ber-separator
+     * yang jelas (mengandung "/model to change" / "/ model to
+     * change", "? for help", "hours remaining", segmen "Chat: …",
+     * atau segmen path), atau pola dua segmen "Model · Mode".
+     * Label bebas "Model: X" dan kalimat asisten ber-separator
+     * tidak boleh memalsukan chip model resmi — itu sumber chip
+     * salah "for history" di v0.2.0.
+     *
+     * Segmen pertama baris status device berbentuk
+     * "DeepSeek V4.1 Flash Efficient" (mode menempel di nama) atau
+     * "DeepSeek V4.1 Flash 10/17" dengan mode sebagai segmen
+     * sendiri ("High"). Keduanya dinormalisasi jadi chip
+     * "DeepSeek V4.1 Flash · Efficient" / "… · High".
+     */
     private fun extractModelAndSession(line: String) {
-        // Model HANYA dari pola status ber-separator (+ effort/marker
-        // status). Label bebas "Model: X" tidak diekstrak: teks
-        // asisten yang membahas model tidak boleh memalsukan chip
-        // model resmi.
         val segments = line.split(SEPARATOR_REGEX).map { it.trim() }
             .filter { it.isNotEmpty() }
         if (segments.size < 2) return
-        val hasStatusMarker = line.contains("/ model to change") ||
+        val hasStatusMarker = MODEL_TO_CHANGE_REGEX.containsMatchIn(line) ||
             line.contains("? for help") ||
             line.contains("hours remaining", ignoreCase = true) ||
-            segments.any { it.startsWith("/") && it.indexOf("/", 1) >= 0 }
-        val effortSegment = segments.firstOrNull { it in EFFORT_LEVELS }
-        if (effortSegment != null && (hasStatusMarker || segments.size == 2)) {
-            effort = effortSegment
+            segments.any { it.startsWith("Chat:", ignoreCase = true) } ||
+            segments.any { isPathSegment(it) }
+        val modeSegment = segments.drop(1).firstOrNull { it in MODE_WORDS }
+        if (!hasStatusMarker && !(segments.size == 2 && modeSegment != null)) {
+            return
         }
         val first = segments.first()
-        when {
-            first in SPEED_TIERS -> if (hasStatusMarker) speedTier = first
-            // Model hanya dari baris status yang jelas, bukan kalimat
-            // asisten yang kebetulan ber-separator.
-            line.contains("/ model to change") ||
-                line.contains("? for help") ||
-                TRAILING_DATE_REGEX.containsMatchIn(first) ||
-                (segments.size == 2 && effortSegment != null &&
-                    first.split(Regex("\\s+")).size >= 2) -> {
-                cleanModelName(first)?.let { stickyModel = it }
-            }
+        // Baris "Fast • High · /path · …" tidak memuat nama model;
+        // mode-nya hanya mengisi bila chip belum punya mode, agar
+        // tidak menimpa mode dari baris model yang sebenarnya.
+        if (first in SPEED_TIERS || first in MODE_WORDS) {
+            if (modelMode == null && modeSegment != null) modelMode = modeSegment
+            return
+        }
+        val (name, trailingMode) = splitTrailingMode(first)
+        val clean = cleanModelName(name) ?: return
+        stickyModel = clean
+        val mode = trailingMode ?: modeSegment
+        if (mode != null) modelMode = mode
+    }
+
+    /** "DeepSeek V4.1 Flash Efficient" -> ("DeepSeek V4.1 Flash", "Efficient"). */
+    private fun splitTrailingMode(segment: String): Pair<String, String?> {
+        val withoutDate = segment.replace(TRAILING_DATE_REGEX, "").trim()
+        val words = withoutDate.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val last = words.lastOrNull()
+        return if (words.size >= 2 && last != null && last in MODE_WORDS) {
+            words.dropLast(1).joinToString(" ") to last
+        } else {
+            withoutDate to null
         }
     }
 
-    /** "DeepSeek V4.1 Flash 10/17" -> "DeepSeek V4.1 Flash". */
+    /**
+     * Nama model yang layak chip: 1-5 kata, diawali huruf kapital/
+     * angka, tanpa tanda kalimat dan tanpa kata petunjuk UI
+     * ("for history", "to change", "Chat:", …).
+     */
     private fun cleanModelName(raw: String): String? {
-        var name = raw.trim().trim('·', '•', '|', '-').trim()
+        var name = raw.trim().trim('·', '•', '|', '-', '✦').trim()
         name = name.replace(TRAILING_DATE_REGEX, "").trim()
-        name = name.replace(TRAILING_EFFORT_REGEX, "").trim()
         if (name.isEmpty() || name.length > 48) return null
         if (MODEL_LABEL_REGEX.containsMatchIn(name)) return null
-        if (name.startsWith("/") || name in SPEED_TIERS || name in EFFORT_LEVELS) return null
+        if (name.startsWith("/") || name.startsWith("~")) return null
+        if (name in SPEED_TIERS || name in MODE_WORDS) return null
+        if (!name.first().isUpperCase() && !name.first().isDigit()) return null
         if (!name.any { it.isLetter() }) return null
-        if (name.contains("model to change", ignoreCase = true)) return null
+        if (name.endsWith(".") || name.endsWith("?") || name.endsWith("!") ||
+            name.contains(":")
+        ) {
+            return null
+        }
+        val words = name.split(Regex("\\s+"))
+        if (words.size > 5) return null
+        val lower = name.lowercase()
+        if (lower.contains("for history") || lower.contains("for help") ||
+            lower.contains("to change") || lower.contains("model") ||
+            lower.contains("chat") || lower.contains("history") ||
+            lower.contains("invite") || lower.contains("refer")
+        ) {
+            return null
+        }
         return name
     }
 
-    private fun extractPath(line: String) {
-        val isStatusLine = line.contains('·') || line.contains('•') ||
-            line.contains("hours remaining", ignoreCase = true)
-        val match = PATH_REGEX.find(line)
-        if (match != null) {
-            val path = match.groupValues[1].trimEnd('.', ',', ')', ']', ':', ';')
-            // Path dari baris status menang; path lain hanya mengisi
-            // bila belum ada (mis. disebut di teks asisten).
-            if (isStatusLine || stickyPath == null) stickyPath = path
-            return
-        }
-        if (isStatusLine) {
-            // Segmen path generik di baris status, mis. /workspace/app.
-            val segment = line.split(SEPARATOR_REGEX).map { it.trim() }
-                .firstOrNull {
-                    it.startsWith("/") && it.indexOf("/", 1) >= 0 &&
-                        !it.contains("model to change")
-                }
-            if (segment != null) {
-                stickyPath = segment.trimEnd('.', ',', ')', ']', ':', ';')
-            }
-        }
+    /** Chip model siap tampil: "Nama · Mode" atau nama saja. */
+    private fun modelChip(): String? {
+        val model = stickyModel ?: return null
+        val mode = modelMode ?: return model
+        return "$model · $mode"
     }
 
+    /** Segmen yang berbentuk path guest/host-storage/config. */
+    private fun isPathSegment(segment: String): Boolean =
+        segment.startsWith("/") || segment.startsWith("~/") ||
+            segment == "~"
+
+    /**
+     * Path proyek HANYA dari segmen path baris status, dan hanya
+     * yang layak proyek: folder config ("~/.config/manicode",
+     * "/root/.config/manicode"), HOME, dan root tidak pernah
+     * diterima — itulah bug header "/root/.config/manicode" saat
+     * proyek sebenarnya /sdcard/Projects. Path yang disebut di
+     * teks asisten juga tidak mengisi path (bisa path file yang
+     * sedang dibahas, bukan cwd). "/storage/emulated/0/X"
+     * dinormalisasi ke guest "/sdcard/X".
+     */
+    private fun extractPath(line: String) {
+        val segments = line.split(SEPARATOR_REGEX).map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (segments.size < 2) return
+        val isStatusLine = MODEL_TO_CHANGE_REGEX.containsMatchIn(line) ||
+            line.contains("? for help") ||
+            line.contains("hours remaining", ignoreCase = true) ||
+            segments.any { it.startsWith("Chat:", ignoreCase = true) } ||
+            segments.any { it in MODE_WORDS }
+        if (!isStatusLine) return
+        val candidate = segments.firstOrNull { segment ->
+            isPathSegment(segment) &&
+                !MODEL_TO_CHANGE_REGEX.containsMatchIn(segment)
+        } ?: return
+        val guest = EnginePaths.normalizeGuestPath(
+            candidate.trimEnd('.', ',', ')', ']', ':', ';'),
+        ) ?: return
+        if (guest == "/" || EnginePaths.isConfigGuestPath(guest)) return
+        stickyPath = guest
+    }
+
+    /** Info sesi ringkas: sisa jam + streak saja (mode ada di chip model). */
     private fun sessionInfo(): String? {
         val parts = listOfNotNull(
-            speedTier,
-            effort,
             hoursRemaining,
             streakDays?.let { "streak $it hari" },
         )
         return parts.joinToString(" · ").ifEmpty { null }
+    }
+
+    /** Detik dari baris timer think, atau null bila bukan baris timer. */
+    private fun timerSecondsIn(line: String): Int? {
+        for (regex in TIMER_REGEXES) {
+            regex.find(line)?.let { match ->
+                return match.groupValues[1].toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    /**
+     * Deteksi layar picker model di [stripped]: judul mengandung
+     * "model" (bukan baris status "/model to change") diikuti
+     * daftar >= 2 opsi, minimal satu berpenanda ❯/>/●/○/◉.
+     * Opsi tanpa penanda (daftar polos di bawah kursor ❯) ikut
+     * diterima selama barisnya pendek dan bukan kalimat/footer.
+     * Baris judul+opsi+petunjuk footer dimasukkan ke [consumed]
+     * agar tidak masuk transcript. Mengembalikan opsi picker
+     * terakhir yang ditemukan (untuk frame aktif), atau kosong.
+     *
+     * Asumsi format (belum terverifikasi persis di device): judul
+     * seperti "Select a model" / "Choose model" / "Model:", opsi
+     * satu baris per model, penanda kursor ❯ atau radio ●/○,
+     * detail sesudah "·"/"-"/dalam kurung, footer petunjuk
+     * panah/Enter/Esc.
+     */
+    private fun extractModelPicker(
+        stripped: List<String>,
+        consumed: MutableSet<Int>,
+    ): List<ModelOption> {
+        var result: List<ModelOption> = emptyList()
+        var index = 0
+        while (index < stripped.size) {
+            val title = stripped[index]
+            if (!isModelPickerTitle(title)) {
+                index++
+                continue
+            }
+            val options = mutableListOf<ModelOption>()
+            var markedCount = 0
+            var lastConsumed = index
+            var i = index + 1
+            var blankRun = 0
+            while (i < stripped.size && i <= index + MAX_PICKER_LINES) {
+                val line = stripped[i]
+                if (line.isEmpty()) {
+                    blankRun++
+                    if (options.isNotEmpty() || blankRun > 1) break
+                    i++
+                    continue
+                }
+                blankRun = 0
+                if (isPickerFooterLine(line)) {
+                    lastConsumed = i
+                    i++
+                    continue
+                }
+                val option = parseModelOptionLine(line)
+                if (option == null) break
+                if (option.second) markedCount++
+                options.add(option.first)
+                lastConsumed = i
+                i++
+            }
+            if (options.size >= 2 && markedCount >= 1) {
+                for (k in index..lastConsumed) consumed.add(k)
+                result = options
+                index = lastConsumed + 1
+            } else {
+                index++
+            }
+        }
+        return result
+    }
+
+    private fun isModelPickerTitle(line: String): Boolean {
+        val s = line.trim()
+        if (s.isEmpty() || s.length > 50) return false
+        if (MODEL_TO_CHANGE_REGEX.containsMatchIn(s)) return false
+        if (s.contains('·') || s.contains('•')) return false
+        if (s.endsWith(".")) return false
+        if (!s.contains("model", ignoreCase = true)) return false
+        return PICKER_TITLE_REGEX.containsMatchIn(s) ||
+            s.endsWith(":") ||
+            s.startsWith("Model", ignoreCase = true)
+    }
+
+    private fun isPickerFooterLine(line: String): Boolean =
+        FOOTER_HINT_REGEX.containsMatchIn(line) ||
+            line.contains("for history", ignoreCase = true) ||
+            line.contains('△') || line.contains('▽')
+
+    /**
+     * Satu baris opsi picker -> (opsi, berpenanda?) atau null bila
+     * baris bukan opsi (kalimat, status, placeholder, dll).
+     */
+    private fun parseModelOptionLine(line: String): Pair<ModelOption, Boolean>? {
+        val s = line.trim()
+        if (s.isEmpty() || s.length > 80) return null
+        if (isSpinnerLine(s) || isAuthLine(s)) return null
+        if (PLACEHOLDER_REGEX.containsMatchIn(s)) return null
+
+        var rest = s
+        var marked = false
+        var selected = false
+        val marker = PICKER_MARKER_REGEX.find(rest)
+        if (marker != null) {
+            marked = true
+            selected = marker.groupValues[1] in SELECTED_MARKERS
+            rest = rest.substring(marker.value.length).trim()
+        }
+        // Nomor urut "1. Nama" / "2) Nama" sesudah penanda (atau polos).
+        rest = rest.replace(PICKER_NUMBER_REGEX, "").trim()
+        if (rest.isEmpty()) return null
+        // Label "(current)"/"(selected)"/"✓" di ekor = terpilih.
+        if (CURRENT_LABEL_REGEX.containsMatchIn(rest)) {
+            selected = true
+            rest = rest.replace(CURRENT_LABEL_REGEX, "").trim()
+        }
+        // Di konteks picker, baris "Nama · Mode" dan nama model
+        // polos adalah opsi sah walau di transcript keduanya noise
+        // (status / label "Model …"): jangan ditolak di sini.
+        // Baris noise lain (referral, status, footer) tetap ditolak
+        // karena namanya tidak plausible sebagai nama model.
+        val modeSeparator = listOf(" · ", " • ", " - ")
+            .firstOrNull { rest.contains(it) }
+        val isModelModeLine = modeSeparator != null &&
+            rest.substringAfterLast(modeSeparator).trim() in MODE_WORDS &&
+            isPlausibleModelOptionName(
+                rest.substringBefore(modeSeparator).trim(),
+            )
+        if (isNoiseLine(rest) && !isModelModeLine &&
+            !isPlausibleModelOptionName(rest)
+        ) {
+            return null
+        }
+        // Pisah nama vs detail: "Nama · detail", "Nama - detail",
+        // "Nama (detail)".
+        var name = rest
+        var detail: String? = null
+        val separatorIndex = listOf(
+            rest.indexOf(" · "),
+            rest.indexOf(" • "),
+            rest.indexOf(" - "),
+        ).filter { it > 0 }.minOrNull()
+        if (separatorIndex != null) {
+            name = rest.substring(0, separatorIndex).trim()
+            detail = rest.substring(separatorIndex + 3).trim()
+                .ifEmpty { null }
+        } else {
+            PAREN_DETAIL_REGEX.find(rest)?.let { match ->
+                name = rest.substring(0, match.range.first).trim()
+                detail = match.groupValues[1].trim().ifEmpty { null }
+            }
+        }
+        if (!isPlausibleModelOptionName(name)) return null
+        return ModelOption(name = name, selected = selected, detail = detail) to marked
+    }
+
+    private fun isPlausibleModelOptionName(name: String): Boolean {
+        if (name.length !in 2..60) return false
+        if (!name.any { it.isLetter() }) return false
+        if (name.endsWith(".") || name.endsWith("?") || name.endsWith("!")) {
+            return false
+        }
+        if (name.contains(':') || name.contains('[') || name.contains(']')) {
+            return false
+        }
+        if (name.split(Regex("\\s+")).size > 6) return false
+        val lower = name.lowercase()
+        return !lower.contains("for history") &&
+            !lower.contains("to change") &&
+            !lower.contains("invite") &&
+            !lower.startsWith("chat:")
     }
 
     private data class PermissionOption(
@@ -730,24 +1053,13 @@ class ScreenInterpreter {
     // Klasifikasi baris
     // ------------------------------------------------------------------
 
-    private data class Classification(
-        val content: List<ContentLine>,
-        val thinkStatus: String?,
-        val thinkStatusIndex: Int?,
-    )
-
     private fun classify(
         cleaned: List<String>,
         stripped: List<String>,
         consumed: Set<Int>,
         sentNormalized: Set<String>,
-        busy: Boolean,
-        spinnerIndices: List<Int>,
-        frameStartIndex: Int,
-    ): Classification {
+    ): List<ContentLine> {
         val content = mutableListOf<ContentLine>()
-        var thinkStatus: String? = null
-        var thinkStatusIndex: Int? = null
         var inFence = false
         var fenceTitle = "Review"
         var inThinkBlock = false
@@ -819,34 +1131,15 @@ class ScreenInterpreter {
             if (isSpinnerLine(line) || isNoiseLine(line)) return@forEachIndexed
             if (isEcho(line, sentNormalized)) return@forEachIndexed
 
-            // Kalimat status think lama di scrollback (di dekat
-            // spinner lama) bukan bubble asisten.
-            if (index < frameStartIndex && isThinkStatusSentence(line) &&
-                (index - 2..index + 2).any { neighbor ->
-                    neighbor in stripped.indices &&
-                        isSpinnerLine(stripped[neighbor])
-                }
-            ) {
-                return@forEachIndexed
-            }
-
-            // Kalimat status think di dekat spinner frame aktif, atau
-            // status yang sama yang masih tampil setelah busy
-            // berakhir. Ekstraksi status hanya dari frame; salinan
-            // lama di scrollback hanya dibuang dari transcript.
-            if (busy && index >= frameStartIndex &&
-                spinnerIndices.any { kotlin.math.abs(it - index) <= 2 } &&
-                isThinkStatusSentence(line)
-            ) {
-                thinkStatus = line
-                thinkStatusIndex = index
-                return@forEachIndexed
-            }
-            if (line == lastThinkStatus) {
-                if ((busy || wasBusy) && index >= frameStartIndex) {
-                    thinkStatus = line
-                    thinkStatusIndex = index
-                }
+            // Kalimat ringkasan think ("Greeting and waiting for
+            // the user to describe their request.") selalu masuk
+            // ThinkLog collapsible — tidak pernah bubble asisten —
+            // di frame maupun scrollback, dekat spinner atau tidak.
+            // Dedupe committed membuat kemunculan berulang di
+            // redraw hanya tampil sekali.
+            if (isThinkStatusSentence(line)) {
+                content.add(ContentLine(Kind.THINK, line, rawIndex = index))
+                inThinkBlock = false
                 return@forEachIndexed
             }
 
@@ -934,7 +1227,7 @@ class ScreenInterpreter {
         while (tidied.lastOrNull()?.kind == Kind.BLANK) {
             tidied.removeAt(tidied.lastIndex)
         }
-        return Classification(tidied, thinkStatus, thinkStatusIndex)
+        return tidied
     }
 
     /** Baris diff hanya bila berurutan >= 3 (satu baris +/- = daftar). */
@@ -1026,9 +1319,12 @@ class ScreenInterpreter {
 
     private fun isThinkStatusSentence(line: String): Boolean {
         if (line.length > 90 || line.contains('`') || line.contains('/')) return false
+        if (line.contains(':') || line.contains('?') || line.contains('!')) {
+            return false
+        }
         if (TOOL_REGEX.containsMatchIn(line)) return false
         val words = line.split(Regex("\\s+")).size
-        if (words > 14) return false
+        if (words !in 3..14) return false
         return THINK_STATUS_REGEX.matches(line) ||
             ((line.endsWith("…") || line.endsWith("...")) && words <= 10)
     }
@@ -1037,6 +1333,23 @@ class ScreenInterpreter {
         val s = line.trim()
         if (s.isEmpty()) return true
         if (isBlockOrBorderDominant(s)) return true
+        // Referral/invite: "✦ Refer friends 'n earn hours:",
+        // "Copy invite link Learn More".
+        if (REFERRAL_REGEX.containsMatchIn(s)) return true
+        if (s.equals("Learn More", ignoreCase = true)) return true
+        // Timestamp sendiri "[10:57 AM]" (biasanya sudah ter-strip).
+        if (TIMESTAMP_ONLY_REGEX.matches(s)) return true
+        // Timer think + Esc: "1s ■ Esc", "2s ■ Esc".
+        if (TIMER_ESC_LINE_REGEX.matches(s)) return true
+        // Footer durasi/ikon: "• 2s • △ ▽".
+        if ((s.contains('△') || s.contains('▽')) && s.length < 40) return true
+        if (FOOTER_DURATION_REGEX.matches(s)) return true
+        // Ringkasan durasi: masuk durasi ThinkLog, bukan transcript.
+        if (COMPLETED_REGEX.containsMatchIn(s)) return true
+        // Petunjuk riwayat: "↑↓ for history" dsb.
+        if (s.contains("for history", ignoreCase = true) && s.length < 60) {
+            return true
+        }
         if (PLACEHOLDER_REGEX.containsMatchIn(s)) return true
         if (STATUS_NOISE_REGEX.containsMatchIn(s)) return true
         if (FOOTER_HINT_REGEX.containsMatchIn(s)) return true
@@ -1047,13 +1360,33 @@ class ScreenInterpreter {
         ) {
             return true
         }
-        // Baris status ber-separator: model/path/help/hours.
+        // Baris status model, kedua ejaan: "/model to change"
+        // (device) dan "/ model to change" (asumsi lama).
+        if (MODEL_TO_CHANGE_REGEX.containsMatchIn(s)) return true
+        val segments = s.split(SEPARATOR_REGEX).map { it.trim() }
+            .filter { it.isNotEmpty() }
         val separators = s.count { it == '·' || it == '•' }
+        // Status dengan segmen "Chat: hai" / "Chat: New chat".
+        if (separators >= 1 &&
+            segments.any { it.startsWith("Chat:", ignoreCase = true) }
+        ) {
+            return true
+        }
+        // Baris status ber-separator: model/path/help/hours/mode.
         if (separators >= 2 &&
-            (s.contains("/ model") || s.contains("? for help") ||
+            (s.contains("? for help") ||
                 s.contains("hours remaining", ignoreCase = true) ||
                 PATH_REGEX.containsMatchIn(s) ||
-                s.split(SEPARATOR_REGEX).any { it.trim() in EFFORT_LEVELS })
+                segments.any { isPathSegment(it) } ||
+                segments.any { it in MODE_WORDS })
+        ) {
+            return true
+        }
+        // Pola dua segmen "Nama Model · Mode" / "Fast · High".
+        if (separators == 1 && segments.size == 2 &&
+            segments[1] in MODE_WORDS &&
+            (segments[0] in SPEED_TIERS ||
+                cleanModelName(splitTrailingMode(segments[0]).first) != null)
         ) {
             return true
         }
@@ -1077,15 +1410,26 @@ class ScreenInterpreter {
     private fun isEcho(line: String, sentNormalized: Set<String>): Boolean {
         if (sentNormalized.isEmpty()) return false
         val candidates = mutableListOf(line)
-        // "[09:50 AM] hai 1h 1m left" -> "hai"
+        // "[09:50 AM] hai 1h 1m left" -> "hai" (timestamp biasanya
+        // sudah ter-strip; ini untuk sisa bentuk lain).
         candidates.add(
             line.replace(TIMESTAMP_PREFIX_REGEX, "")
+                .replace(TIMESTAMP_SUFFIX_REGEX, "")
                 .replace(TIME_LEFT_SUFFIX_REGEX, "")
                 .trim(),
         )
         candidates.add(line.replace(PROMPT_MARKER_REGEX, "").trim())
         candidates.add(line.replace(USER_PREFIX_REGEX, "").trim())
-        candidates.addAll(line.split(SEPARATOR_REGEX).map { it.trim() })
+        // Penanda dekoratif di awal: "✦ hai", "● hai", "> hai".
+        candidates.add(line.trimStart('✦', '✱', '●', '○', '❯', '>', '›', ' ')
+            .trim())
+        // Segmen status: "… · Chat: hai" -> "hai".
+        val segments = line.split(SEPARATOR_REGEX).map { it.trim() }
+        candidates.addAll(segments)
+        segments.firstOrNull { it.startsWith("Chat:", ignoreCase = true) }
+            ?.let { candidates.add(it.substringAfter(':').trim()) }
+        // Kutip pembungkus echo.
+        candidates.add(line.trim().trim('"', '\'', '“', '”').trim())
         return candidates.any { normalize(it) in sentNormalized }
     }
 
@@ -1123,12 +1467,26 @@ class ScreenInterpreter {
             .trimEnd()
     }
 
+    /**
+     * Buang timestamp "[10:57 AM]" di awal/akhir baris; baris yang
+     * hanya timestamp menjadi kosong. Konten sesudah timestamp
+     * dipertahankan (echo-nya ditangani isEcho).
+     */
+    private fun stripTimestamp(line: String): String {
+        var s = line.trim()
+        if (TIMESTAMP_ONLY_REGEX.matches(s)) return ""
+        s = s.replace(TIMESTAMP_PREFIX_REGEX, "").trim()
+        s = s.replace(TIMESTAMP_SUFFIX_REGEX, "").trim()
+        return s
+    }
+
     private fun normalize(text: String): String =
         text.trim().lowercase().replace(Regex("\\s+"), " ")
 
     companion object {
         private const val MAX_COMMITTED_LINES = 4000
         private const val MAX_SUGGESTIONS = 3
+        private const val MAX_PICKER_LINES = 24
         private const val PERMISSION_SUPPRESS_MS = 10_000L
         private const val AUTH_REDACTED_TEXT =
             "Sesi berakhir — login ulang dari Home."
@@ -1143,11 +1501,20 @@ class ScreenInterpreter {
         private const val BORDER_CHARS =
             "─│╭╮╰╯├┤┬┴┼═║╔╗╚╝╠╣╦╩╬┌┐└┘┬┴├┤┼┏┓┗┛┣┫┳┻╋━┃"
         private const val BORDER_EDGE_CHARS = "│┃║"
-        private const val SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓●○■□✻✽✢·•…"
+        private const val SPINNER_CHARS = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◑◒◓●○■□✻✽✢✦✱·•…"
 
-        private val EFFORT_LEVELS =
-            setOf("High", "Medium", "Low", "Max", "Minimal", "None", "Auto")
+        /**
+         * Kata mode model di baris status: menempel di nama
+         * ("DeepSeek V4.1 Flash Efficient") atau segmen sendiri
+         * ("High"). "Efficient" adalah mode device v0.2.0.
+         */
+        private val MODE_WORDS = setOf(
+            "Efficient", "Balanced", "Quality", "Fast", "Standard",
+            "Turbo", "Slow", "High", "Medium", "Low", "Max",
+            "Minimal", "None", "Auto",
+        )
         private val SPEED_TIERS = setOf("Fast", "Standard", "Slow", "Turbo")
+        private val SELECTED_MARKERS = setOf("❯", "●", "◉")
 
         private val OSC_REGEX =
             Regex("\u001B\\][^\u0007\u001B]*(\u0007|\u001B\\\\)")
@@ -1164,12 +1531,17 @@ class ScreenInterpreter {
         private val MODEL_LABEL_REGEX =
             Regex("""^Model[:\s]+(.+)$""", RegexOption.IGNORE_CASE)
         private val TRAILING_DATE_REGEX = Regex("""\s+\d{1,2}/\d{1,2}$""")
-        private val TRAILING_EFFORT_REGEX =
-            Regex("""\s+(High|Medium|Low|Max|Minimal)$""")
-        private val HOURS_REGEX =
-            Regex("""(\d+:\d{2})\s*/\s*(\d+:\d{2})\s*hours?\s+remaining""", RegexOption.IGNORE_CASE)
-        private val STREAK_REGEX =
-            Regex("""(\d+)\s*day\s+streak""", RegexOption.IGNORE_CASE)
+        // "/model to change" (device) dan "/ model to change".
+        private val MODEL_TO_CHANGE_REGEX =
+            Regex("""/\s?model\s+to\s+change""", RegexOption.IGNORE_CASE)
+        private val HOURS_REGEX = Regex(
+            """(\d+:\d{2})\s*/\s*(\d+:\d{2})\s*(?:hours?\s+remaining|jam\s+tersisa|left)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val STREAK_REGEX = Regex(
+            """(?:(\d+)\s*day\s+streak|streak\s+(\d+)\s*hari)""",
+            RegexOption.IGNORE_CASE,
+        )
         private val SPONSORED_REGEX =
             Regex("""^(\[?ad\]?|sponsored|iklan)[:\s-]""", RegexOption.IGNORE_CASE)
         private val BULLET_REGEX = Regex("""^([-*•·]|\d+[.)])\s+""")
@@ -1177,11 +1549,32 @@ class ScreenInterpreter {
         private val ESC_INTERRUPT_REGEX = Regex(
             """(?i)(esc\s+to\s+interrupt|■\s*esc\b|esc:\s*back\s+to\s+draft)""",
         )
-        // Spinner thinking dengan huruf yang hilang/tertukar karena
-        // redraw parsial: thinking, hinking, tinking, thnking, thiking.
+        // Spinner thinking/working dengan huruf yang hilang/tertukar
+        // karena redraw parsial: thinking, hinking, tinking,
+        // thnking, thiking, working, processing, ...
         private val SPINNER_WORD_REGEX = Regex(
-            """(?i)^(th[i1]?nk\w*|hinking|tinking|thnking|thiking|thikning|thinkng|thinking)""" +
-                """\s*(\.\.\.|…)?\s*(■.*|esc.*|\(.*\))?$""",
+            """(?i)^(th[i1]?nk\w*|hinking|tinking|thnking|thiking|thikning|thinkng|thinking|""" +
+                """working|processing|generating|reasoning|loading|waiting)""" +
+                """\s*(\.\.\.|…)?\s*(■.*|esc.*|\d+s.*|\(.*\))?$""",
+        )
+        // Timer think dalam berbagai bentuk baris otomatis CLI.
+        private val TIMER_REGEXES = listOf(
+            Regex("""^\s*[•·]?\s*(\d+)s\s*[•·]?\s*(?:■\s*esc|esc\b|△|▽)""", RegexOption.IGNORE_CASE),
+            Regex("""\b(\d+)s\s+■\s*esc\b""", RegexOption.IGNORE_CASE),
+            Regex("""completed\s+in\s+(\d+)s\b""", RegexOption.IGNORE_CASE),
+            Regex("""^\s*[•·]\s*(\d+)s\s*[•·]"""),
+        )
+        private val TIMER_ESC_LINE_REGEX = Regex(
+            """^\s*[•·]?\s*\d+s\s*(?:■\s*)?esc\b.*$""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val FOOTER_DURATION_REGEX =
+            Regex("""^\s*[•·]\s*\d+s\b.*$""")
+        private val COMPLETED_REGEX = Regex(
+            """(?i)^[✓✔]?\s*completed\s+in\s+\d+s\b""",
+        )
+        private val REFERRAL_REGEX = Regex(
+            """(?i)(refer\s+friends|invite\s+link|copy\s+invite|earn\s+hours|referral)""",
         )
         private val THINK_STATUS_REGEX = Regex(
             """^[A-Z][\w'-]*ing\b.*(\.|…|\.\.\.)$""",
@@ -1207,7 +1600,7 @@ class ScreenInterpreter {
             RegexOption.IGNORE_CASE,
         )
         private val SYSTEM_LINE_REGEX = Regex(
-            """^(Error|Warning|Warn|Failed|Failure|Completed in|✓\s*Completed|✗|⚠)[:\s]""",
+            """^(Error|Warning|Warn|Failed|Failure|✗|⚠)[:\s]""",
             RegexOption.IGNORE_CASE,
         )
         private val DIFF_LINE_REGEX = Regex("""^([+-]\s|[+-][^+\-\s]|@@)""")
@@ -1217,10 +1610,11 @@ class ScreenInterpreter {
 
         private val PLACEHOLDER_REGEX = Regex(
             """(?i)(enter a coding task|add to the current task|""" +
-                """enter a task|type a message|ask anything)""",
+                """enter a task|type a message|ask anything|""" +
+                """type to search|search models|filter models)""",
         )
         private val STATUS_NOISE_REGEX = Regex(
-            """(?i)(/ model to change|\? for help|chat:\s*new chat|""" +
+            """(?i)(/\s?model to change|\? for help|chat:\s*new chat|""" +
                 """session active|end session|may use data for ai training|""" +
                 """starting your model session|your message is saved|""" +
                 """esc:\s*back to draft|try one of these|""" +
@@ -1228,17 +1622,22 @@ class ScreenInterpreter {
                 """\[\d{1,2}:\d{2}\s*[AP]M\].*\bleft\b)""",
         )
         private val FOOTER_HINT_REGEX = Regex(
-            """(?i)(esc to interrupt|ctrl\+c|↑↓|enter to select|""" +
+            """(?i)(esc to interrupt|esc to (cancel|close|go back)|ctrl\+c|↑↓|""" +
+                """enter to select|to navigate|arrow keys|""" +
                 """tab to (complete|switch)|shift\+tab|press enter to)""",
         )
+        private val TIMESTAMP_ONLY_REGEX =
+            Regex("""^\[\d{1,2}:\d{2}\s*[AP]M\]$""", RegexOption.IGNORE_CASE)
         private val TIMESTAMP_PREFIX_REGEX =
             Regex("""^\[\d{1,2}:\d{2}\s*[AP]M\]\s*""", RegexOption.IGNORE_CASE)
+        private val TIMESTAMP_SUFFIX_REGEX =
+            Regex("""\s*\[\d{1,2}:\d{2}\s*[AP]M\]$""", RegexOption.IGNORE_CASE)
         private val TIME_LEFT_SUFFIX_REGEX =
             Regex("""\s+\d+h\s*\d*m\s+left$""", RegexOption.IGNORE_CASE)
         private val PROMPT_MARKER_REGEX = Regex("""^[❯>›]\s+""")
         private val USER_PREFIX_REGEX =
             Regex("""^(You|User|Human)[:\s]+""", RegexOption.IGNORE_CASE)
-        private val ASSISTANT_MARKER_REGEX = Regex("""^[●⏺]\s+""")
+        private val ASSISTANT_MARKER_REGEX = Regex("""^[●⏺✦]\s+""")
         private val BORDER_PREFIX_REGEX = Regex("""^\s*[│┃║]\s?""")
         private val BORDER_SUFFIX_REGEX = Regex("""\s*[│┃║]\s*$""")
 
@@ -1262,6 +1661,17 @@ class ScreenInterpreter {
                 """((?:Yes|No|Allow once|Allow always|Allow|Deny|Approve|Reject|Cancel)\b.*)$""",
             RegexOption.IGNORE_CASE,
         )
+        private val PICKER_TITLE_REGEX = Regex(
+            """(?i)\b(select|choose|switch|pick)\b.*\bmodels?\b|""" +
+                """\bmodels?\s+(selection|picker|options?)\b|""" +
+                """^models?\s*[:\-]?\s*$""",
+        )
+        private val PICKER_MARKER_REGEX = Regex("""^([❯>●○◉◯])\s*""")
+        private val PICKER_NUMBER_REGEX = Regex("""^\d+[.)]\s+""")
+        private val CURRENT_LABEL_REGEX = Regex(
+            """(?i)\s*(\(current\)|\(selected\)|✓)\s*$""",
+        )
+        private val PAREN_DETAIL_REGEX = Regex("""\s*\(([^()]{1,60})\)\s*$""")
         private val YES_NO_REGEX = Regex("""(?i)\[y/n\]|\(y/n\)""")
     }
 }

@@ -20,3 +20,7 @@ app/src/main/jniLibs/**/*.so
 app/src/main/res/drawable-nodpi/logo.png
 gradle/wrapper/gradle-wrapper.jar
 app/src/main/res/mipmap-*/ic_launcher*.png
+# Keystore signing tetap tinggal DI LUAR repo (../signing/); jangan commit.
+*.keystore
+*.jks
+signing/

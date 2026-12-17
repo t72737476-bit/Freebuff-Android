@@ -17,14 +17,52 @@ android {
         // targetSdk 28 disengaja: eksekusi binary proot dari nativeLibraryDir
         // terbukti di target ini; aplikasi sideload, bukan Play Store.
         targetSdk = 28
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
+    // Signing debug tetap (lihat docs/SIGNING.md) agar APK bisa menimpa
+    // instalasi sebelumnya. Resolusi keystore, urutan prioritas:
+    //   1. Env FREEBUFF_KEYSTORE_PATH (CI: hasil decode secret
+    //      FREEBUFF_KEYSTORE_B64; lihat android-build.yml).
+    //   2. File ../../signing/debug.keystore relatif folder modul app/
+    //      (= <workspace>/freebuff-app/signing/debug.keystore, DI LUAR repo;
+    //      jangan pernah di-commit).
+    //   3. Tidak ada keduanya -> keystore debug default AGP
+    //      (~/.android/debug.keystore, dibuat otomatis; tanda tangannya
+    //      berbeda dari keystore tetap).
+    // Password/alias dari env FREEBUFF_KEYSTORE_PASSWORD /
+    // FREEBUFF_KEY_ALIAS / FREEBUFF_KEY_PASSWORD, fallback ke nilai debug
+    // publik standar Android.
+    signingConfigs {
+        getByName("debug") {
+            val envKeystore = System.getenv("FREEBUFF_KEYSTORE_PATH")
+                ?.takeIf { it.isNotBlank() }
+            val localKeystore = file("../../signing/debug.keystore")
+            val resolvedKeystore = when {
+                envKeystore != null -> file(envKeystore)
+                localKeystore.isFile -> localKeystore
+                else -> null // default AGP
+            }
+            if (resolvedKeystore != null) {
+                storeFile = resolvedKeystore
+                storePassword = System.getenv("FREEBUFF_KEYSTORE_PASSWORD")
+                    ?.takeIf { it.isNotBlank() } ?: "android"
+                keyAlias = System.getenv("FREEBUFF_KEY_ALIAS")
+                    ?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
+                keyPassword = System.getenv("FREEBUFF_KEY_PASSWORD")
+                    ?.takeIf { it.isNotBlank() } ?: "android"
+            }
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }

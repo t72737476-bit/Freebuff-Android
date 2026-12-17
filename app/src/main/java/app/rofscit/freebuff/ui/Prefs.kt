@@ -27,10 +27,21 @@ object Prefs {
 
     fun tierName(context: Context): String? = prefs(context).getString(KEY_TIER, null)
 
-    fun projectPath(context: Context): String? = prefs(context).getString(KEY_PROJECT, null)
+    /**
+     * Folder proyek sebagai path GUEST ("/sdcard/..."). Nilai lama yang
+     * tersimpan sebagai path host ("/storage/emulated/0/..." atau path
+     * rootfs) dinormalisasi saat dibaca; nilai tak layak (mis. folder
+     * config manicode) dianggap belum ada -> pemanggil pakai default
+     * [GuestPaths.DEFAULT_PROJECT_GUEST].
+     */
+    fun projectPath(context: Context): String? =
+        GuestPaths.normalizeProjectGuest(prefs(context).getString(KEY_PROJECT, null))
 
+    /** Simpan folder proyek; selalu dinormalisasi ke path guest. */
     fun setProjectPath(context: Context, path: String) {
-        prefs(context).edit().putString(KEY_PROJECT, path).apply()
+        val guest = GuestPaths.normalizeProjectGuest(path)
+            ?: GuestPaths.DEFAULT_PROJECT_GUEST
+        prefs(context).edit().putString(KEY_PROJECT, guest).apply()
     }
 
     fun lang(context: Context): Lang =

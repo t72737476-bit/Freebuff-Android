@@ -16,8 +16,16 @@ sealed interface ChatEvent {
     /** Teks jawaban asisten (baris-baris digabung). */
     data class AssistantText(val text: String) : ChatEvent
 
-    /** Blok berpikir/log internal yang bisa dilipat di UI. */
-    data class ThinkLog(val title: String, val body: String) : ChatEvent
+    /**
+     * Blok berpikir/log internal yang bisa dilipat di UI.
+     * [durationSeconds] terisi bila timer think terdeteksi di layar
+     * (mis. baris "2s ■ Esc" / footer "• 2s • △ ▽"), selain itu null.
+     */
+    data class ThinkLog(
+        val title: String,
+        val body: String,
+        val durationSeconds: Int? = null,
+    ) : ChatEvent
 
     /** Panggilan tool (Bash/Glob/Read/Edit/Write/dll). */
     data class ToolLog(
