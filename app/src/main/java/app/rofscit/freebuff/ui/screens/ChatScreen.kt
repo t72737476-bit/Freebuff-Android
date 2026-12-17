@@ -1,16 +1,31 @@
 package app.rofscit.freebuff.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,6 +40,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -42,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,14 +66,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,12 +96,14 @@ import app.rofscit.freebuff.ui.components.toast
 import app.rofscit.freebuff.ui.motion.chevronRotate
 import app.rofscit.freebuff.ui.motion.popIn
 import app.rofscit.freebuff.ui.motion.pressScale
+import app.rofscit.freebuff.ui.motion.staggerIn
 import app.rofscit.freebuff.ui.theme.FbColors
 import java.io.File
 
 /**
- * Chat fullscreen (nav bawah sembunyi). Tanpa bar Ctrl/extra-keys,
- * Enter = baris baru, kirim lewat tombol lingkaran hijau.
+ * Chat native rapih (bukan terminal mentah): transcript dari event bersih
+ * engine, command palette "/", pemilih berkas "@", mode bash "!".
+ * Nav bawah sembunyi; Enter = baris baru, kirim lewat tombol lingkaran.
  */
 @Composable
 fun ChatScreen(
@@ -89,12 +115,16 @@ fun ChatScreen(
     val context = LocalContext.current
     val s = LocalStrings.current
     val events by session.events.collectAsState()
-    val isRunning by session.isRunning.collectAsState()
+    val uiState by session.uiState.collectAsState()
     val isBusy by session.isBusy.collectAsState()
     val currentPath by session.currentPath.collectAsState()
     val detectedModel by session.detectedModel.collectAsState()
 
-    var input by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf(TextFieldValue("")) }
+    var bashMode by remember { mutableStateOf(false) }
+    var showPalette by remember { mutableStateOf(false) }
+    var showFilePicker by remember { mutableStateOf(false) }
+    val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
     LaunchedEffect(cwd.absolutePath, resumeId) {
@@ -108,17 +138,86 @@ fun ChatScreen(
     }
     BackHandler { onBack() }
 
-    // Auto-scroll halus ke bawah saat event baru.
-    LaunchedEffect(events.size) {
-        if (events.isNotEmpty()) {
-            listState.animateScrollToItem(
-                index = events.lastIndex,
-                scrollOffset = 100_000,
-            )
+    val busy = uiState.busy || isBusy
+    val path = uiState.path?.takeIf { it.isNotBlank() }
+        ?: currentPath.ifBlank { cwd.absolutePath }
+    val model = uiState.model?.takeIf { it.isNotBlank() } ?: detectedModel
+    val sessionInfo = uiState.sessionInfo?.takeIf { it.isNotBlank() }
+    val adLine = uiState.adLine?.takeIf { it.isNotBlank() }
+
+    // AdLine tidak pernah masuk transcript; iklan hanya strip bawah composer.
+    val visibleEvents = remember(events) { events.filter { it !is ChatEvent.AdLine } }
+    val hasConversation = visibleEvents.any {
+        it is ChatEvent.UserMessage || it is ChatEvent.AssistantText
+    }
+    // Indikator busy hanya bila belum ada ThinkLog live di akhir transcript.
+    val showBusyIndicator = busy && visibleEvents.lastOrNull() !is ChatEvent.ThinkLog
+    val totalItems = visibleEvents.size + if (showBusyIndicator) 1 else 0
+
+    // Auto-scroll halus hanya bila user sedang di dekat bawah; kalau user
+    // scroll ke atas membaca, posisi tidak dipaksa turun.
+    var stickToBottom by remember { mutableStateOf(true) }
+    val nearBottom by remember { derivedStateOf { isNearBottom(listState) } }
+    val isDragged by listState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(isDragged, nearBottom) {
+        if (isDragged) stickToBottom = nearBottom
+    }
+    val isScrolling = listState.isScrollInProgress
+    LaunchedEffect(isScrolling) {
+        if (!isScrolling) stickToBottom = isNearBottom(listState)
+    }
+    LaunchedEffect(visibleEvents.size, showBusyIndicator) {
+        if (stickToBottom && totalItems > 0) {
+            listState.animateScrollToItem(index = totalItems - 1, scrollOffset = 100_000)
+        }
+    }
+    // Event terakhir yang masih tumbuh (teks streaming) ikut digeser.
+    val lastGrowth = when (val last = visibleEvents.lastOrNull()) {
+        is ChatEvent.AssistantText -> last.text.length
+        is ChatEvent.ThinkLog -> last.body.length
+        is ChatEvent.ToolLog -> last.detail.length
+        else -> 0
+    }
+    LaunchedEffect(lastGrowth) {
+        if (stickToBottom && totalItems > 0 && !listState.isScrollInProgress) {
+            listState.scrollToItem(index = totalItems - 1, scrollOffset = 100_000)
         }
     }
 
-    val lastAd = events.filterIsInstance<ChatEvent.AdLine>().lastOrNull()?.text
+    fun pickCommand(command: FbCommand) {
+        showPalette = false
+        if (command.needsArg) {
+            val text = command.name + " "
+            input = TextFieldValue(text, selection = TextRange(text.length))
+            focusRequester.requestFocus()
+        } else {
+            // Bersihkan composer hanya bila isinya memang ketikan command.
+            if (input.text.trimStart().startsWith("/")) input = TextFieldValue("")
+            stickToBottom = true
+            session.sendCommand(command.name)
+        }
+    }
+
+    fun sendCurrent() {
+        val text = input.text.trim()
+        if (text.isEmpty()) return
+        stickToBottom = true
+        when {
+            bashMode -> session.send(if (text.startsWith("!")) text else "!$text")
+            // Slash command satu baris dikirim sebagai command, bukan pesan.
+            text.startsWith("/") && !text.contains('\n') -> session.sendCommand(text)
+            else -> session.send(text)
+        }
+        // Mode bash satu kali pakai: reset sesudah kirim.
+        bashMode = false
+        input = TextFieldValue("")
+    }
+
+    // Panel inline: mengetik "/" di awal composer (belum ada spasi).
+    val inlineQuery = input.text.takeIf { it.startsWith("/") && !it.contains(' ') && !it.contains('\n') }
+    val inlineCommands = remember(inlineQuery) {
+        if (inlineQuery == null) emptyList() else filterCommands(inlineQuery.drop(1))
+    }
 
     Column(
         modifier = Modifier
@@ -128,32 +227,14 @@ fun ChatScreen(
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // Header: back, chip path real-time, chip model, New Chat.
+        // Header: back, chip path real-time, tombol Chat Baru.
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconCircleButton(R.drawable.ic_back, "Kembali") { onBack() }
             Spacer(Modifier.width(8.dp))
-            Row(
-                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FbChip(
-                    text = currentPath.ifBlank { cwd.absolutePath },
-                    iconRes = R.drawable.ic_folder,
-                    textColor = FbColors.Text,
-                )
-                // Chip model hanya bila model benar-benar terdeteksi.
-                detectedModel?.let { model ->
-                    FbChip(
-                        text = model,
-                        textColor = FbColors.Accent,
-                        borderColor = FbColors.Accent.copy(alpha = 0.5f),
-                    )
-                }
-            }
+            PathChip(path = path, modifier = Modifier.weight(1f))
             Spacer(Modifier.width(8.dp))
             val newChatInteraction = remember { MutableInteractionSource() }
             Row(
@@ -166,7 +247,9 @@ fun ChatScreen(
                         interactionSource = newChatInteraction, indication = null,
                     ) {
                         session.newChat()
-                        input = ""
+                        input = TextFieldValue("")
+                        bashMode = false
+                        stickToBottom = true
                     }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -179,48 +262,100 @@ fun ChatScreen(
             }
         }
 
-        // Pesan
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            itemsIndexed(events.filter { it !is ChatEvent.AdLine }, key = { index, _ -> index }) { _, event ->
-                ChatEventItem(event)
-            }
-            if (isBusy) {
-                item(key = "running-indicator") {
-                    Text(
-                        "Freebuff sedang bekerja…",
-                        color = FbColors.Muted,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(start = 2.dp),
+        // Satu baris chip rapi: model terdeteksi + info sesi (bila ada).
+        if (model != null || sessionInfo != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (model != null) {
+                    FbChip(
+                        text = model,
+                        textColor = FbColors.Accent,
+                        borderColor = FbColors.Accent.copy(alpha = 0.5f),
                     )
+                }
+                if (sessionInfo != null) {
+                    FbChip(text = sessionInfo, textColor = FbColors.Muted)
                 }
             }
         }
 
-        // Composer
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom,
+        if (!hasConversation) {
+            EmptyChatState(
+                suggestions = uiState.suggestions.ifEmpty { DefaultSuggestions },
+                lastSystemLine = visibleEvents
+                    .filterIsInstance<ChatEvent.SystemLine>().lastOrNull()?.text,
+                showBusyIndicator = showBusyIndicator,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                onSuggestion = { suggestion ->
+                    stickToBottom = true
+                    session.send(suggestion)
+                },
+            )
+        } else {
+            // Transcript
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                itemsIndexed(visibleEvents, key = { index, _ -> index }) { _, event ->
+                    ChatEventItem(event)
+                }
+                if (showBusyIndicator) {
+                    item(key = "busy-indicator") { BusyIndicator() }
+                }
+            }
+        }
+
+        // Panel command inline terfilter di atas composer.
+        AnimatedVisibility(
+            visible = inlineCommands.isNotEmpty(),
+            enter = fadeIn(tween(160)) + expandVertically(spring(dampingRatio = 0.85f, stiffness = 380f)),
+            exit = fadeOut(tween(120)) + shrinkVertically(spring(dampingRatio = 0.9f, stiffness = 420f)),
+        ) {
+            InlineCommandPanel(
+                commands = inlineCommands,
+                onPick = ::pickCommand,
+                modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 8.dp),
+            )
+        }
+
+        // Composer: kartu membulat, toolbar / @ ! di bawah teks.
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(FbColors.Surface)
+                .border(
+                    1.dp,
+                    if (bashMode) FbColors.Accent.copy(alpha = 0.65f)
+                    else FbColors.Border.copy(alpha = 0.5f),
+                    RoundedCornerShape(22.dp),
+                ),
         ) {
             TextField(
                 value = input,
                 onValueChange = { input = it },
                 placeholder = {
-                    Text(s.messageHint, color = FbColors.Muted)
+                    Text(
+                        if (bashMode) "Perintah bash…" else s.messageHint,
+                        color = FbColors.Muted,
+                    )
                 },
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(22.dp))
-                    .border(1.dp, FbColors.Border.copy(alpha = 0.5f), RoundedCornerShape(22.dp)),
+                modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                 maxLines = 6,
                 colors = TextFieldDefaults.colors(
-                    focusedContainerColor = FbColors.Surface,
-                    unfocusedContainerColor = FbColors.Surface,
-                    disabledContainerColor = FbColors.Surface,
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                    disabledContainerColor = Color.Transparent,
                     focusedIndicatorColor = Color.Transparent,
                     unfocusedIndicatorColor = Color.Transparent,
                     cursorColor = FbColors.Accent,
@@ -228,34 +363,56 @@ fun ChatScreen(
                     unfocusedTextColor = FbColors.Text,
                 ),
             )
-            Spacer(Modifier.width(10.dp))
-            if (isBusy) {
-                // Tombol interrupt kecil saat agent menjawab; kirim tetap tampil.
-                val stopInteraction = remember { MutableInteractionSource() }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                GlyphButton(label = "/", desc = "Command", accentText = true) {
+                    showPalette = true
+                }
+                GlyphButton(label = "@", desc = "Sebut berkas") {
+                    showFilePicker = true
+                }
+                GlyphButton(
+                    label = "!",
+                    desc = "Mode bash",
+                    active = bashMode,
+                ) { bashMode = !bashMode }
+                Spacer(Modifier.weight(1f))
+                if (busy) {
+                    // Interrupt kecil hanya saat busy; kirim tetap tampil.
+                    val stopInteraction = remember { MutableInteractionSource() }
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .pressScale(stopInteraction)
+                            .clip(CircleShape)
+                            .background(FbColors.SurfaceRaised)
+                            .border(
+                                1.dp,
+                                FbColors.Danger.copy(alpha = 0.6f),
+                                CircleShape,
+                            )
+                            .clickable(
+                                interactionSource = stopInteraction, indication = null,
+                            ) { session.interrupt() }
+                            .semantics { contentDescription = "Berhenti" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier.size(12.dp).clip(RoundedCornerShape(3.dp))
+                                .background(FbColors.Danger),
+                        )
+                    }
+                }
+                val sendInteraction = remember { MutableInteractionSource() }
+                val canSend = input.text.isNotBlank()
                 Box(
                     modifier = Modifier
                         .size(42.dp)
-                        .pressScale(stopInteraction)
-                        .clip(CircleShape)
-                        .background(FbColors.Danger)
-                        .clickable(
-                            interactionSource = stopInteraction, indication = null,
-                        ) { session.interrupt() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        Modifier.size(14.dp).clip(RoundedCornerShape(3.dp))
-                            .background(FbColors.Bg),
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-            }
-            run {
-                val sendInteraction = remember { MutableInteractionSource() }
-                val canSend = input.isNotBlank()
-                Box(
-                    modifier = Modifier
-                        .size(50.dp)
                         .pressScale(sendInteraction)
                         .clip(CircleShape)
                         .background(
@@ -265,38 +422,301 @@ fun ChatScreen(
                         .clickable(
                             interactionSource = sendInteraction, indication = null,
                             enabled = canSend,
-                        ) {
-                            session.send(input.trim())
-                            input = ""
-                        },
+                        ) { sendCurrent() },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         painterResource(R.drawable.ic_send),
                         contentDescription = "Kirim",
                         tint = if (canSend) FbColors.OnAccent else FbColors.Muted,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
         }
 
-        // Strip AD ramping di paling bawah (hanya bila Freebuff menampilkan iklan).
-        if (lastAd != null) Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(FbColors.Surface)
-                .padding(horizontal = 14.dp, vertical = 5.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                lastAd.orEmpty(),
-                color = FbColors.Muted,
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        // Strip AD ramping satu baris di bawah composer (hanya uiState.adLine).
+        if (adLine != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FbColors.Surface)
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    "AD",
+                    color = FbColors.AccentDim,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    adLine,
+                    color = FbColors.Muted,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+
+    if (showPalette) {
+        CommandPaletteSheet(
+            onDismiss = { showPalette = false },
+            onPick = ::pickCommand,
+        )
+    }
+    if (showFilePicker) {
+        FilePickerSheet(
+            cwd = cwd,
+            onDismiss = { showFilePicker = false },
+            onPick = { entry ->
+                showFilePicker = false
+                val insert = "@" + entry.relPath + (if (entry.isDir) "/" else "") + " "
+                val start = minOf(input.selection.start, input.selection.end)
+                val end = maxOf(input.selection.start, input.selection.end)
+                input = TextFieldValue(
+                    text = input.text.replaceRange(start, end, insert),
+                    selection = TextRange(start + insert.length),
+                )
+                focusRequester.requestFocus()
+            },
+        )
+    }
+    // Prompt izin: wajib tombol eksplisit, dengan jalan keluar
+    // darurat "Tutup dialog" yang hanya menyembunyikan dialog
+    // secara lokal (tanpa keystroke) sampai prompt berubah.
+    var dismissedPermissionHash by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(uiState.permission) {
+        if (uiState.permission == null) dismissedPermissionHash = null
+    }
+    uiState.permission?.let { permission ->
+        val permissionHash =
+            (permission.title + "\u0000" + permission.detail).hashCode()
+        if (permissionHash != dismissedPermissionHash) {
+            PermissionDialog(
+                permission = permission,
+                onApprove = { session.respondPermission(true) },
+                onReject = { session.respondPermission(false) },
+                onDismissLocal = { dismissedPermissionHash = permissionHash },
             )
         }
+    }
+}
+
+private val DefaultSuggestions = listOf(
+    "Explain this codebase",
+    "Find opportunities to refactor",
+    "Improve my test coverage",
+)
+
+/** Dekat bawah = item terakhir (atau sebelumnya) terlihat & dasarnya dekat. */
+private fun isNearBottom(state: LazyListState): Boolean {
+    val info = state.layoutInfo
+    val total = info.totalItemsCount
+    if (total == 0) return true
+    val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return true
+    if (lastVisible.index < total - 2) return false
+    if (lastVisible.index < total - 1) return true
+    val bottomGap = (lastVisible.offset + lastVisible.size) - info.viewportEndOffset
+    return bottomGap <= 320
+}
+
+/** Chip path header dengan ellipsis (path panjang tidak mendorong tombol). */
+@Composable
+private fun PathChip(path: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(FbColors.Surface)
+            .border(1.dp, FbColors.Border.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(R.drawable.ic_folder),
+            contentDescription = null,
+            tint = FbColors.Text,
+            modifier = Modifier.size(14.dp),
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            path,
+            color = FbColors.Text,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** Empty state: logo, judul singkat, chip saran yang langsung terkirim. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EmptyChatState(
+    suggestions: List<String>,
+    lastSystemLine: String?,
+    showBusyIndicator: Boolean,
+    modifier: Modifier = Modifier,
+    onSuggestion: (String) -> Unit,
+) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 26.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Image(
+                painter = painterResource(R.drawable.logo),
+                contentDescription = "Freebuff",
+                modifier = Modifier
+                    .size(88.dp)
+                    .popIn()
+                    .clip(RoundedCornerShape(24.dp)),
+            )
+            Spacer(Modifier.height(18.dp))
+            Text(
+                "Mau bangun apa hari ini?",
+                color = FbColors.Text,
+                style = MaterialTheme.typography.titleLarge,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.staggerIn(0),
+            )
+            Spacer(Modifier.height(7.dp))
+            Text(
+                "Tulis pesan, ketuk saran di bawah, atau tekan / untuk command.",
+                color = FbColors.Muted,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.staggerIn(1),
+            )
+            Spacer(Modifier.height(20.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(
+                    8.dp, Alignment.CenterHorizontally,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                suggestions.forEachIndexed { index, suggestion ->
+                    val interaction = remember { MutableInteractionSource() }
+                    Text(
+                        suggestion,
+                        color = FbColors.Text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier
+                            .staggerIn(index + 2)
+                            .pressScale(interaction)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(FbColors.Surface)
+                            .border(
+                                1.dp,
+                                FbColors.Border.copy(alpha = 0.55f),
+                                RoundedCornerShape(999.dp),
+                            )
+                            .clickable(
+                                interactionSource = interaction, indication = null,
+                            ) { onSuggestion(suggestion) }
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                    )
+                }
+            }
+            if (showBusyIndicator) {
+                Spacer(Modifier.height(22.dp))
+                BusyIndicator()
+            }
+            if (!lastSystemLine.isNullOrBlank()) {
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    lastSystemLine,
+                    color = FbColors.Muted,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+/** Indikator busy: tiga titik berdenyut + label. */
+@Composable
+private fun BusyIndicator() {
+    val transition = rememberInfiniteTransition(label = "busyDots")
+    Row(
+        modifier = Modifier.padding(start = 2.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        repeat(3) { index ->
+            val alpha by transition.animateFloat(
+                initialValue = 0.25f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 420),
+                    repeatMode = RepeatMode.Reverse,
+                    initialStartOffset = StartOffset(index * 150),
+                ),
+                label = "busyDot$index",
+            )
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .graphicsLayer { this.alpha = alpha }
+                    .clip(CircleShape)
+                    .background(FbColors.Accent),
+            )
+            Spacer(Modifier.width(5.dp))
+        }
+        Spacer(Modifier.width(4.dp))
+        Text(
+            "Freebuff bekerja…",
+            color = FbColors.Muted,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+/** Tombol glyph kotak membulat di toolbar composer: / @ ! */
+@Composable
+private fun GlyphButton(
+    label: String,
+    desc: String,
+    active: Boolean = false,
+    accentText: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .pressScale(interaction)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (active) FbColors.Accent else FbColors.SurfaceRaised)
+            .border(
+                1.dp,
+                if (active) FbColors.Accent else FbColors.Border.copy(alpha = 0.45f),
+                RoundedCornerShape(11.dp),
+            )
+            .clickable(
+                interactionSource = interaction, indication = null, onClick = onClick,
+            )
+            .semantics { contentDescription = desc },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = when {
+                active -> FbColors.OnAccent
+                accentText -> FbColors.Accent
+                else -> FbColors.Text
+            },
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 17.sp,
+        )
     }
 }
 
@@ -365,19 +785,8 @@ private fun ChatEventItem(event: ChatEvent) {
             exitCode = event.exitCode,
         )
         is ChatEvent.ReviewBlock -> ReviewBlockItem(event.title, event.code)
-        is ChatEvent.AdLine -> {
-            Box(
-                modifier = Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(FbColors.Surface)
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(event.text, color = FbColors.Muted,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
+        // AdLine tidak dirender di transcript (hanya strip bawah composer).
+        is ChatEvent.AdLine -> Unit
         is ChatEvent.SystemLine -> {
             Text(
                 event.text,
