@@ -1,0 +1,17 @@
+#!/bin/sh
+# Shim xdg-open untuk di dalam proot rootfs.
+#
+# Tidak ada browser di dalam rootfs. Saat Freebuff membuka URL login
+# (lewat BROWSER=/usr/local/bin/xdg-open), URL ditulis ke
+# /shared/login-url.txt yang ter-bind ke filesDir/shared di host;
+# aplikasi Android membacanya dan membuka URL di browser/Custom Tab.
+# Kredensial tidak pernah melewati shim ini.
+set -eu
+
+URL="${1:-}"
+if [ -n "$URL" ]; then
+  mkdir -p /shared
+  printf '%s' "$URL" > /shared/login-url.txt
+  echo "$URL"
+fi
+exit 0

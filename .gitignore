@@ -1,0 +1,22 @@
+*.iml
+.gradle/
+.kotlin/
+local.properties
+/build/
+/app/build/
+/core-engine/build/
+/core-files/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+rootfs/
+*.tar.gz
+.DS_Store
+.idea/
+# Binary asli tidak dipush; versi *.b64 yang masuk repo (lihat README)
+app/src/main/jniLibs/**/*.so
+app/src/main/res/drawable-nodpi/logo.png
+gradle/wrapper/gradle-wrapper.jar
+app/src/main/res/mipmap-*/ic_launcher*.png

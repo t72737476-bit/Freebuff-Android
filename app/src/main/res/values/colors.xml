@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="fb_bg">#141615</color>
+    <color name="fb_surface">#202327</color>
+    <color name="fb_muted">#ACB3BF</color>
+    <color name="fb_border">#536175</color>
+    <color name="fb_accent">#9EFC62</color>
+    <color name="fb_text">#F2F5F2</color>
+    <color name="ic_launcher_background">#000000</color>
+</resources>
